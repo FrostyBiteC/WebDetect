@@ -1,0 +1,1276 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>VISION-TRACKER MVP</title>
+    
+    <!-- TensorFlow.js and COCO-SSD from CDN -->
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd"></script>
+    
+    <!-- JetBrains Mono font for cyber-security aesthetic -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet">
+    
+    <style>
+        /* ============================================
+           CSS RESET & BASE STYLES
+           ============================================ */
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        :root {
+            --bg-primary: #0a0a0a;
+            --bg-secondary: #111111;
+            --bg-tertiary: #1a1a1a;
+            --text-primary: #00ff88;
+            --text-secondary: #00ccff;
+            --accent-danger: #ff3366;
+            --accent-warning: #ffcc00;
+            --border-color: #333333;
+            --font-mono: 'JetBrains Mono', 'Roboto Mono', monospace;
+        }
+
+        body {
+            font-family: var(--font-mono);
+            background-color: var(--bg-primary);
+            color: var(--text-primary);
+            min-height: 100vh;
+            overflow-x: hidden;
+        }
+
+        /* ============================================
+           HEADER STYLES
+           ============================================ */
+        .header {
+            background: linear-gradient(180deg, var(--bg-secondary) 0%, var(--bg-primary) 100%);
+            border-bottom: 2px solid var(--text-primary);
+            padding: 1rem 2rem;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 1rem;
+        }
+
+        .header-title {
+            font-size: 1.5rem;
+            font-weight: 700;
+            letter-spacing: 2px;
+            text-shadow: 0 0 10px rgba(0, 255, 136, 0.5);
+        }
+
+        .header-title::before {
+            content: "◉ ";
+            color: var(--accent-danger);
+            animation: pulse 2s infinite;
+        }
+
+        @keyframes pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.3; }
+        }
+
+        .header-links {
+            display: flex;
+            gap: 1.5rem;
+        }
+
+        .header-link {
+            color: var(--text-secondary);
+            text-decoration: none;
+            font-size: 0.8rem;
+            opacity: 0.8;
+            transition: opacity 0.3s;
+        }
+
+        .header-link:hover {
+            opacity: 1;
+            text-shadow: 0 0 5px var(--text-secondary);
+        }
+
+        .header-link::before {
+            content: "→ ";
+        }
+
+        /* ============================================
+           MAIN LAYOUT
+           ============================================ */
+        .main-container {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 1rem;
+            padding: 1rem;
+            max-width: 1920px;
+            margin: 0 auto;
+        }
+
+        /* ============================================
+           VIEWPORT SECTION (Video + Canvas)
+           ============================================ */
+        .viewport-container {
+            flex: 1;
+            min-width: 640px;
+            position: relative;
+            background: var(--bg-secondary);
+            border: 2px solid var(--border-color);
+            border-radius: 4px;
+            overflow: hidden;
+        }
+
+        .viewport-wrapper {
+            position: relative;
+            width: 100%;
+            aspect-ratio: 16/9;
+            background: #000;
+        }
+
+        #webcam {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            transform: scaleX(-1); /* Mirror effect */
+        }
+
+        #overlay-canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            pointer-events: none;
+            transform: scaleX(-1); /* Mirror effect to match video */
+        }
+
+        /* ============================================
+           TELEMETRY HUD (Top-left overlay)
+           ============================================ */
+        .telemetry-hud {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            background: rgba(0, 0, 0, 0.8);
+            border: 1px solid var(--text-primary);
+            border-radius: 4px;
+            padding: 0.75rem 1rem;
+            font-size: 0.75rem;
+            line-height: 1.6;
+            z-index: 10;
+            backdrop-filter: blur(4px);
+        }
+
+        .telemetry-item {
+            display: flex;
+            justify-content: space-between;
+            gap: 2rem;
+        }
+
+        .telemetry-label {
+            color: #666;
+        }
+
+        .telemetry-value {
+            color: var(--text-primary);
+            font-weight: 600;
+        }
+
+        .telemetry-value.status-loading {
+            color: var(--accent-warning);
+        }
+
+        .telemetry-value.status-ready {
+            color: var(--text-primary);
+        }
+
+        .telemetry-value.status-error {
+            color: var(--accent-danger);
+        }
+
+        /* ============================================
+           CONTROL PANEL (Right sidebar)
+           ============================================ */
+        .control-panel {
+            width: 320px;
+            min-width: 280px;
+            background: var(--bg-secondary);
+            border: 2px solid var(--border-color);
+            border-radius: 4px;
+            padding: 1.5rem;
+        }
+
+        .panel-section {
+            margin-bottom: 2rem;
+        }
+
+        .panel-section:last-child {
+            margin-bottom: 0;
+        }
+
+        .section-title {
+            font-size: 0.85rem;
+            color: var(--text-secondary);
+            margin-bottom: 1rem;
+            padding-bottom: 0.5rem;
+            border-bottom: 1px solid var(--border-color);
+            text-transform: uppercase;
+            letter-spacing: 1px;
+        }
+
+        /* Toggle Switch Styles */
+        .toggle-item {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 1rem;
+            padding: 0.5rem 0;
+        }
+
+        .toggle-label {
+            font-size: 0.8rem;
+            color: #ccc;
+        }
+
+        .toggle-switch {
+            position: relative;
+            width: 50px;
+            height: 24px;
+            background: var(--bg-tertiary);
+            border-radius: 12px;
+            cursor: pointer;
+            transition: background 0.3s;
+            border: 1px solid var(--border-color);
+        }
+
+        .toggle-switch.active {
+            background: var(--text-primary);
+        }
+
+        .toggle-switch::after {
+            content: "";
+            position: absolute;
+            top: 2px;
+            left: 2px;
+            width: 18px;
+            height: 18px;
+            background: #fff;
+            border-radius: 50%;
+            transition: transform 0.3s;
+        }
+
+        .toggle-switch.active::after {
+            transform: translateX(26px);
+        }
+
+        /* Slider Styles */
+        .slider-item {
+            margin-bottom: 1.5rem;
+        }
+
+        .slider-label {
+            display: flex;
+            justify-content: space-between;
+            font-size: 0.75rem;
+            color: #999;
+            margin-bottom: 0.5rem;
+        }
+
+        .slider-value {
+            color: var(--text-secondary);
+        }
+
+        input[type="range"] {
+            width: 100%;
+            height: 6px;
+            background: var(--bg-tertiary);
+            border-radius: 3px;
+            outline: none;
+            -webkit-appearance: none;
+        }
+
+        input[type="range"]::-webkit-slider-thumb {
+            -webkit-appearance: none;
+            width: 18px;
+            height: 18px;
+            background: var(--text-secondary);
+            border-radius: 50%;
+            cursor: pointer;
+            transition: transform 0.2s;
+        }
+
+        input[type="range"]::-webkit-slider-thumb:hover {
+            transform: scale(1.2);
+        }
+
+        input[type="range"]::-moz-range-thumb {
+            width: 18px;
+            height: 18px;
+            background: var(--text-secondary);
+            border-radius: 50%;
+            cursor: pointer;
+            border: none;
+        }
+
+        /* Permission Error Message */
+        .error-message {
+            display: none;
+            background: rgba(255, 51, 102, 0.1);
+            border: 1px solid var(--accent-danger);
+            border-radius: 4px;
+            padding: 1rem;
+            margin-top: 1rem;
+            font-size: 0.8rem;
+            color: var(--accent-danger);
+        }
+
+        .error-message.visible {
+            display: block;
+        }
+
+        /* ============================================
+           DEVELOPER BRIDGE SECTION
+           ============================================ */
+        .dev-bridge {
+            width: 100%;
+            background: var(--bg-secondary);
+            border: 2px solid var(--border-color);
+            border-radius: 4px;
+            padding: 1.5rem;
+            margin-top: 1rem;
+        }
+
+        .dev-bridge-title {
+            font-size: 1rem;
+            color: var(--text-secondary);
+            margin-bottom: 1rem;
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+        }
+
+        .dev-bridge-title::before {
+            content: "⚡";
+        }
+
+        .dev-bridge-description {
+            font-size: 0.8rem;
+            color: #888;
+            margin-bottom: 1.5rem;
+            line-height: 1.6;
+        }
+
+        .clone-commands {
+            display: flex;
+            flex-direction: column;
+            gap: 1rem;
+        }
+
+        .clone-item {
+            background: var(--bg-tertiary);
+            border: 1px solid var(--border-color);
+            border-radius: 4px;
+            padding: 1rem;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 1rem;
+        }
+
+        .clone-info {
+            flex: 1;
+        }
+
+        .clone-repo-name {
+            font-size: 0.85rem;
+            color: var(--text-primary);
+            margin-bottom: 0.25rem;
+        }
+
+        .clone-repo-desc {
+            font-size: 0.7rem;
+            color: #666;
+        }
+
+        .clone-command {
+            font-family: var(--font-mono);
+            font-size: 0.75rem;
+            color: var(--text-secondary);
+            background: var(--bg-primary);
+            padding: 0.5rem 0.75rem;
+            border-radius: 3px;
+            user-select: all;
+        }
+
+        .copy-btn {
+            background: transparent;
+            border: 1px solid var(--text-secondary);
+            color: var(--text-secondary);
+            padding: 0.5rem 1rem;
+            font-family: var(--font-mono);
+            font-size: 0.75rem;
+            cursor: pointer;
+            border-radius: 3px;
+            transition: all 0.3s;
+        }
+
+        .copy-btn:hover {
+            background: var(--text-secondary);
+            color: var(--bg-primary);
+        }
+
+        .copy-btn.copied {
+            background: var(--text-primary);
+            border-color: var(--text-primary);
+            color: var(--bg-primary);
+        }
+
+        /* ============================================
+           RESPONSIVE DESIGN
+           ============================================ */
+        @media (max-width: 1024px) {
+            .main-container {
+                flex-direction: column;
+            }
+
+            .viewport-container {
+                min-width: 100%;
+            }
+
+            .control-panel {
+                width: 100%;
+            }
+        }
+
+        @media (max-width: 640px) {
+            .header {
+                flex-direction: column;
+                text-align: center;
+            }
+
+            .header-links {
+                flex-direction: column;
+                gap: 0.5rem;
+            }
+
+            .telemetry-hud {
+                font-size: 0.6rem;
+                padding: 0.5rem;
+            }
+        }
+
+        /* Loading spinner for model */
+        .loading-overlay {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            display: none;
+            flex-direction: column;
+            align-items: center;
+            gap: 1rem;
+        }
+
+        .loading-overlay.visible {
+            display: flex;
+        }
+
+        .spinner {
+            width: 40px;
+            height: 40px;
+            border: 3px solid var(--border-color);
+            border-top-color: var(--text-primary);
+            border-radius: 50%;
+            animation: spin 1s linear infinite;
+        }
+
+        @keyframes spin {
+            to { transform: rotate(360deg); }
+        }
+
+        .loading-text {
+            font-size: 0.75rem;
+            color: var(--text-primary);
+        }
+    </style>
+</head>
+<body>
+    <!-- ============================================
+         HEADER
+         ============================================ -->
+    <header class="header">
+        <div class="header-title">VISION-TRACKER MVP</div>
+        <nav class="header-links">
+            <a href="https://github.com/pageauc/cam-track" target="_blank" class="header-link">cam-track (Python)</a>
+            <a href="https://github.com/JunweiLiang/Object_Detection_Tracking" target="_blank" class="header-link">Object_Detection_Tracking (Python)</a>
+        </nav>
+    </header>
+
+    <!-- ============================================
+         MAIN CONTAINER
+         ============================================ -->
+    <main class="main-container">
+        
+        <!-- VIEWPORT: Video + Canvas Overlay -->
+        <div class="viewport-container">
+            <div class="viewport-wrapper">
+                <!-- Webcam video element -->
+                <video id="webcam" autoplay playsinline muted></video>
+                
+                <!-- Transparent canvas for drawing bounding boxes -->
+                <canvas id="overlay-canvas"></canvas>
+                
+                <!-- Loading spinner -->
+                <div class="loading-overlay" id="loading-overlay">
+                    <div class="spinner"></div>
+                    <span class="loading-text">INITIALIZING MODEL...</span>
+                </div>
+                
+                <!-- Telemetry HUD (Top-left corner) -->
+                <div class="telemetry-hud">
+                    <div class="telemetry-item">
+                        <span class="telemetry-label">FPS:</span>
+                        <span class="telemetry-value" id="fps-display">0</span>
+                    </div>
+                    <div class="telemetry-item">
+                        <span class="telemetry-label">ACTIVE_TRACKS:</span>
+                        <span class="telemetry-value" id="tracks-display">0</span>
+                    </div>
+                    <div class="telemetry-item">
+                        <span class="telemetry-label">MODEL_STATUS:</span>
+                        <span class="telemetry-value status-loading" id="model-status">LOADING</span>
+                    </div>
+                </div>
+            </div>
+            
+            <!-- Error Message -->
+            <div class="error-message" id="error-message">
+                <strong>CAMERA ACCESS ERROR:</strong> Unable to access webcam. Please ensure you've granted camera permissions and that no other application is using the camera.
+            </div>
+        </div>
+
+        <!-- CONTROL PANEL: Right sidebar -->
+        <aside class="control-panel">
+            
+            <!-- Toggle Switches Section -->
+            <div class="panel-section">
+                <h3 class="section-title">Tracking Controls</h3>
+                
+                <div class="toggle-item">
+                    <span class="toggle-label">Motion Tracking</span>
+                    <div class="toggle-switch active" id="motion-toggle" data-enabled="true"></div>
+                </div>
+                
+                <div class="toggle-item">
+                    <span class="toggle-label">AI Detection</span>
+                    <div class="toggle-switch active" id="ai-toggle" data-enabled="true"></div>
+                </div>
+            </div>
+
+            <!-- Sliders Section -->
+            <div class="panel-section">
+                <h3 class="section-title">Sensitivity Settings</h3>
+                
+                <div class="slider-item">
+                    <div class="slider-label">
+                        <span>Motion Sensitivity</span>
+                        <span class="slider-value" id="motion-sensitivity-value">25</span>
+                    </div>
+                    <input type="range" id="motion-sensitivity" min="5" max="100" value="25">
+                </div>
+                
+                <div class="slider-item">
+                    <div class="slider-label">
+                        <span>Detection Confidence</span>
+                        <span class="slider-value" id="confidence-value">0.5</span>
+                    </div>
+                    <input type="range" id="confidence-threshold" min="0.1" max="0.9" step="0.05" value="0.5">
+                </div>
+            </div>
+
+            <!-- Status Section -->
+            <div class="panel-section">
+                <h3 class="section-title">System Status</h3>
+                <div class="telemetry-item" style="font-size: 0.75rem; margin-bottom: 0.5rem;">
+                    <span class="telemetry-label">Webcam:</span>
+                    <span class="telemetry-value" id="webcam-status">OFFLINE</span>
+                </div>
+                <div class="telemetry-item" style="font-size: 0.75rem; margin-bottom: 0.5rem;">
+                    <span class="telemetry-label">AI Model:</span>
+                    <span class="telemetry-value" id="ai-status">LOADING</span>
+                </div>
+                <div class="telemetry-item" style="font-size: 0.75rem;">
+                    <span class="telemetry-label">Resolution:</span>
+                    <span class="telemetry-value" id="resolution-status">--</span>
+                </div>
+            </div>
+        </aside>
+
+        <!-- DEVELOPER BRIDGE SECTION -->
+        <section class="dev-bridge">
+            <h2 class="dev-bridge-title">Developer Bridge</h2>
+            <p class="dev-bridge-description">
+                This web application is a JavaScript mirror of the original Python-based computer vision projects. 
+                The Motion Tracking engine implements frame differencing algorithms similar to cam-track, while 
+                the Object Detection engine uses TensorFlow.js COCO-SSD to replicate the functionality of 
+                JunweiLiang's Object Detection and Tracking pipeline.
+            </p>
+            
+            <div class="clone-commands">
+                <div class="clone-item">
+                    <div class="clone-info">
+                        <div class="clone-repo-name">pageauc/cam-track</div>
+                        <div class="clone-repo-desc">Python motion tracking using OpenCV frame differencing</div>
+                    </div>
+                    <code class="clone-command">gh repo clone pageauc/cam-track</code>
+                    <button class="copy-btn" data-command="gh repo clone pageauc/cam-track">Copy</button>
+                </div>
+                
+                <div class="clone-item">
+                    <div class="clone-info">
+                        <div class="clone-repo-name">JunweiLiang/Object_Detection_Tracking</div>
+                        <div class="clone-repo-desc">Python object detection and tracking with deep learning</div>
+                    </div>
+                    <code class="clone-command">gh repo clone JunweiLiang/Object_Detection_Tracking</code>
+                    <button class="copy-btn" data-command="gh repo clone JunweiLiang/Object_Detection_Tracking">Copy</button>
+                </div>
+            </div>
+        </section>
+    </main>
+
+    <script>
+        /**
+         * ============================================
+         * VISION TRACKER MVP - MAIN APPLICATION
+         * ============================================
+         * 
+         * This application implements two tracking engines:
+         * 
+         * 1. MOTION TRACKING ENGINE
+         *    Inspired by: https://github.com/pageauc/cam-track
+         *    Algorithm: Frame differencing with threshold-based motion detection
+         *    - Stores previous frame as "ghost" frame
+         *    - Computes absolute difference between current and previous frames
+         *    - Applies threshold to create binary motion mask
+         *    - Finds contours/bounding boxes around moving clusters
+         *    - Similar to OpenCV's cv2.absdiff() and cv2.findContours()
+         * 
+         * 2. OBJECT DETECTION ENGINE
+         *    Inspired by: https://github.com/JunweiLiang/Object_Detection_Tracking
+         *    Algorithm: COCO-SSD neural network inference
+         *    - Loads pre-trained COCO-SSD model from TensorFlow.js
+         *    - Runs inference on video frames every 500ms
+         *    - Detects 90 COCO classes (person, car, dog, etc.)
+         *    - Applies confidence threshold filtering
+         *    - Draws labeled bounding boxes with neon-blue styling
+         *    - Similar to Python's object detection pipeline using TensorFlow/PyTorch
+         */
+
+        // ============================================
+        // GLOBAL STATE AND CONFIGURATION
+        // ============================================
+        const state = {
+            // Tracking toggles
+            motionTrackingEnabled: true,
+            aiDetectionEnabled: true,
+            
+            // Sensitivity settings
+            motionSensitivity: 25,      // Threshold for motion detection (0-255)
+            confidenceThreshold: 0.5,   // Minimum confidence for AI detection (0-1)
+            
+            // Model and processing state
+            model: null,                // COCO-SSD model instance
+            isModelLoading: true,       // Model loading status
+            lastAiDetectionTime: 0,     // Timestamp of last AI inference
+            aiDetectionInterval: 500,   // Minimum ms between AI detections
+            
+            // Frame processing
+            previousFrameData: null,    // Stores previous frame for differencing
+            activeTracks: 0,            // Current number of detected objects/tracks
+            
+            // Performance metrics
+            fps: 0,                     // Current frames per second
+            frameCount: 0,              // Frames since last FPS calculation
+            lastFpsTime: performance.now(),
+            
+            // Canvas dimensions (set during initialization)
+            canvasWidth: 0,
+            canvasHeight: 0
+        };
+
+        // DOM Element References
+        const elements = {
+            video: document.getElementById('webcam'),
+            canvas: document.getElementById('overlay-canvas'),
+            ctx: null,  // Canvas 2D context (initialized later)
+            
+            // HUD elements
+            fpsDisplay: document.getElementById('fps-display'),
+            tracksDisplay: document.getElementById('tracks-display'),
+            modelStatus: document.getElementById('model-status'),
+            webcamStatus: document.getElementById('webcam-status'),
+            aiStatus: document.getElementById('ai-status'),
+            resolutionStatus: document.getElementById('resolution-status'),
+            errorMessage: document.getElementById('error-message'),
+            loadingOverlay: document.getElementById('loading-overlay'),
+            
+            // Controls
+            motionToggle: document.getElementById('motion-toggle'),
+            aiToggle: document.getElementById('ai-toggle'),
+            motionSensitivity: document.getElementById('motion-sensitivity'),
+            motionSensitivityValue: document.getElementById('motion-sensitivity-value'),
+            confidenceThreshold: document.getElementById('confidence-threshold'),
+            confidenceValue: document.getElementById('confidence-value'),
+            
+            // Copy buttons
+            copyButtons: document.querySelectorAll('.copy-btn')
+        };
+
+        // ============================================
+        // UTILITY FUNCTIONS
+        // ============================================
+
+        /**
+         * Calculate grayscale value from RGB
+         * Mirrors Python: gray = 0.299*r + 0.587*g + 0.114*b
+         */
+        function rgbToGrayscale(r, g, b) {
+            return 0.299 * r + 0.587 * g + 0.114 * b;
+        }
+
+        /**
+         * Convert confidence threshold slider (0.1-0.9) to display value
+         */
+        function formatConfidence(value) {
+            return parseFloat(value).toFixed(2);
+        }
+
+        // ============================================
+        // WEBCAM INITIALIZATION
+        // ============================================
+
+        /**
+         * Initialize webcam with 720p constraints
+         * Handles permission errors gracefully
+         */
+        async function initWebcam() {
+            try {
+                // Request webcam with 720p resolution
+                const constraints = {
+                    video: {
+                        width: { ideal: 1280 },
+                        height: { ideal: 720 },
+                        facingMode: 'user'
+                    },
+                    audio: false
+                };
+
+                const stream = await navigator.mediaDevices.getUserMedia(constraints);
+                elements.video.srcObject = stream;
+                
+                // Wait for video metadata to load
+                await new Promise((resolve) => {
+                    elements.video.onloadedmetadata = () => {
+                        resolve();
+                    };
+                });
+
+                // Update status displays
+                elements.webcamStatus.textContent = 'ONLINE';
+                elements.webcamStatus.className = 'telemetry-value status-ready';
+                elements.resolutionStatus.textContent = `${elements.video.videoWidth}x${elements.video.videoHeight}`;
+                
+                // Initialize canvas with video dimensions
+                initCanvas();
+                
+                // Start the main processing loop
+                requestAnimationFrame(processFrame);
+                
+            } catch (error) {
+                console.error('Webcam initialization error:', error);
+                elements.webcamStatus.textContent = 'ERROR';
+                elements.webcamStatus.className = 'telemetry-value status-error';
+                elements.errorMessage.classList.add('visible');
+            }
+        }
+
+        /**
+         * Initialize canvas dimensions to match video
+         */
+        function initCanvas() {
+            state.canvasWidth = elements.video.videoWidth;
+            state.canvasHeight = elements.video.videoHeight;
+            
+            elements.canvas.width = state.canvasWidth;
+            elements.canvas.height = state.canvasHeight;
+            elements.ctx = elements.canvas.getContext('2d');
+        }
+
+        // ============================================
+        // COCO-SSD MODEL LOADING
+        // ============================================
+
+        /**
+         * Load COCO-SSD model from TensorFlow.js CDN
+         * Mirrors Python: model = tf.saved_model.load() or similar
+         */
+        async function loadModel() {
+            elements.loadingOverlay.classList.add('visible');
+            
+            try {
+                // Load COCO-SSD model
+                // This is equivalent to loading a pre-trained model in Python
+                state.model = await cocoSsd.load();
+                
+                state.isModelLoading = false;
+                elements.modelStatus.textContent = 'READY';
+                elements.modelStatus.className = 'telemetry-value status-ready';
+                elements.aiStatus.textContent = 'READY';
+                elements.aiStatus.className = 'telemetry-value status-ready';
+                elements.loadingOverlay.classList.remove('visible');
+                
+                console.log('COCO-SSD model loaded successfully');
+            } catch (error) {
+                console.error('Model loading error:', error);
+                elements.modelStatus.textContent = 'ERROR';
+                elements.modelStatus.className = 'telemetry-value status-error';
+                elements.aiStatus.textContent = 'ERROR';
+                elements.aiStatus.className = 'telemetry-value status-error';
+                elements.loadingOverlay.classList.remove('visible');
+            }
+        }
+
+        // ============================================
+        // MOTION TRACKING ENGINE
+        // ============================================
+
+        /**
+         * Motion Tracking Engine - Frame Differencing Algorithm
+         * 
+         * INSPIRED BY: cam-track (https://github.com/pageauc/cam-track)
+         * 
+         * Python equivalent logic:
+         *     # Convert frames to grayscale
+         *     gray1 = cv2.cvtColor(frame1, cv2.COLOR_BGR2GRAY)
+         *     gray2 = cv2.cvtColor(frame2, cv2.COLOR_BGR2GRAY)
+         *     
+         *     # Compute absolute difference
+         *     diff = cv2.absdiff(gray1, gray2)
+         *     
+         *     # Apply threshold
+         *     _, thresh = cv2.threshold(diff, sensitivity, 255, cv2.THRESH_BINARY)
+         *     
+         *     # Find contours
+         *     contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+         *     
+         *     # Draw bounding boxes
+         *     for contour in contours:
+         *         if cv2.contourArea(contour) > min_area:
+         *             x, y, w, h = cv2.boundingRect(contour)
+         *             cv2.rectangle(frame, (x, y), (x+w, y+h), (0, 255, 0), 2)
+         * 
+         * JavaScript implementation follows the same pipeline:
+         * 1. Extract pixel data from current frame
+         * 2. Compare with previous "ghost" frame
+         * 3. Calculate pixel differences
+         * 4. Apply threshold to create binary mask
+         * 5. Find connected regions (contours)
+         * 6. Draw green bounding boxes around motion clusters
+         */
+        
+        /**
+         * Detect motion using frame differencing
+         * Returns array of bounding boxes [x, y, width, height]
+         */
+        function detectMotion(currentFrameData) {
+            const motionBoxes = [];
+            
+            // Need previous frame to compare
+            if (!state.previousFrameData) {
+                state.previousFrameData = new Uint8ClampedArray(currentFrameData.data);
+                return motionBoxes;
+            }
+
+            const width = state.canvasWidth;
+            const height = state.canvasHeight;
+            const threshold = state.motionSensitivity;
+            
+            // Create a binary motion mask
+            // 1 = motion detected, 0 = no motion
+            const motionMask = new Uint8Array(width * height);
+            
+            // Compare current frame with previous frame
+            // Process every 4th pixel (RGBA) for performance
+            for (let y = 0; y < height; y += 2) {
+                for (let x = 0; x < width; x += 2) {
+                    const i = (y * width + x) * 4;
+                    
+                    // Convert to grayscale (simplified)
+                    const currentGray = (currentFrameData.data[i] + currentFrameData.data[i + 1] + currentFrameData.data[i + 2]) / 3;
+                    const previousGray = (state.previousFrameData[i] + state.previousFrameData[i + 1] + state.previousFrameData[i + 2]) / 3;
+                    
+                    // Calculate absolute difference
+                    const diff = Math.abs(currentGray - previousGray);
+                    
+                    // Apply threshold - similar to cv2.threshold()
+                    if (diff > threshold) {
+                        motionMask[y * width + x] = 1;
+                    }
+                }
+            }
+            
+            // Find motion clusters using simple grid-based approach
+            // This approximates cv2.findContours() functionality
+            const clusterSize = 20;  // Minimum cluster size
+            const gridSize = 10;     // Grid cell size for clustering
+            
+            for (let gridY = 0; gridY < height; gridY += gridSize) {
+                for (let gridX = 0; gridX < width; gridX += gridSize) {
+                    let motionCount = 0;
+                    
+                    // Count motion pixels in this grid cell
+                    for (let y = gridY; y < Math.min(gridY + gridSize, height); y++) {
+                        for (let x = gridX; x < Math.min(gridX + gridSize, width); x++) {
+                            if (motionMask[y * width + x]) {
+                                motionCount++;
+                            }
+                        }
+                    }
+                    
+                    // If enough motion in this area, add bounding box
+                    if (motionCount > clusterSize) {
+                        motionBoxes.push({
+                            x: gridX,
+                            y: gridY,
+                            width: gridSize * 4,  // Expand box
+                            height: gridSize * 4,
+                            type: 'motion'
+                        });
+                    }
+                }
+            }
+            
+            // Update previous frame for next comparison
+            state.previousFrameData = new Uint8ClampedArray(currentFrameData.data);
+            
+            return motionBoxes;
+        }
+
+        // ============================================
+        // OBJECT DETECTION ENGINE
+        // ============================================
+
+        /**
+         * Object Detection Engine - COCO-SSD Inference
+         * 
+         * INSPIRED BY: JunweiLiang/Object_Detection_Tracking
+         * (https://github.com/JunweiLiang/Object_Detection_Tracking)
+         * 
+         * Python equivalent logic:
+         *     # Load model
+         *     model = tf.saved_model.load('path/to/model')
+         *     
+         *     # Preprocess image
+         *     input_tensor = tf.convert_to_tensor(image)
+         *     input_tensor = input_tensor[tf.newaxis, ...]
+         *     
+         *     # Run inference
+         *     detections = model(input_tensor)
+         *     
+         *     # Filter by confidence
+         *     for detection in detections:
+         *         if detection['score'] > confidence_threshold:
+             *             box = detection['box']
+         *             label = detection['class']
+         *             score = detection['score']
+         *             draw_bounding_box(image, box, label, score)
+         * 
+         * JavaScript implementation:
+         * 1. Pass video element to COCO-SSD model
+         * 2. Model returns array of detections
+         * 3. Filter by confidence threshold
+         * 4. Draw labeled bounding boxes with neon-blue styling
+         * 5. Run asynchronously every 500ms to avoid blocking UI
+         */
+        
+        /**
+         * Run AI object detection
+         * Returns array of detection objects
+         */
+        async function detectObjects() {
+            if (!state.model || !state.aiDetectionEnabled) {
+                return [];
+            }
+
+            const now = performance.now();
+            
+            // Throttle AI detection to every 500ms
+            // This prevents blocking the main thread
+            if (now - state.lastAiDetectionTime < state.aiDetectionInterval) {
+                return state.lastDetections || [];
+            }
+
+            state.lastAiDetectionTime = now;
+
+            try {
+                // Run COCO-SSD detection
+                // The model returns predictions in format:
+                // [{bbox: [x, y, width, height], class: 'person', score: 0.95}, ...]
+                const predictions = await state.model.detect(elements.video);
+                
+                // Filter by confidence threshold
+                const filteredPredictions = predictions.filter(
+                    pred => pred.score >= state.confidenceThreshold
+                );
+                
+                // Store for throttling
+                state.lastDetections = filteredPredictions;
+                
+                return filteredPredictions;
+            } catch (error) {
+                console.error('Detection error:', error);
+                return [];
+            }
+        }
+
+        // ============================================
+        // RENDERING FUNCTIONS
+        // ============================================
+
+        /**
+         * Draw motion tracking bounding boxes (green)
+         * Style matches cam-track visualization
+         */
+        function drawMotionBoxes(boxes) {
+            elements.ctx.strokeStyle = '#00ff88';  // Neon green
+            elements.ctx.lineWidth = 2;
+            elements.ctx.shadowColor = '#00ff88';
+            elements.ctx.shadowBlur = 10;
+
+            boxes.forEach(box => {
+                elements.ctx.strokeRect(box.x, box.y, box.width, box.height);
+                
+                // Draw corner markers for cyber-security aesthetic
+                const cornerSize = 10;
+                elements.ctx.fillStyle = '#00ff88';
+                
+                // Top-left corner
+                elements.ctx.fillRect(box.x, box.y, cornerSize, 2);
+                elements.ctx.fillRect(box.x, box.y, 2, cornerSize);
+                
+                // Bottom-right corner
+                elements.ctx.fillRect(box.x + box.width - cornerSize, box.y + box.height - 2, cornerSize, 2);
+                elements.ctx.fillRect(box.x + box.width - 2, box.y + box.height - cornerSize, 2, cornerSize);
+            });
+
+            // Reset shadow
+            elements.ctx.shadowBlur = 0;
+        }
+
+        /**
+         * Draw AI detection bounding boxes (neon blue) with labels
+         * Style inspired by JunweiLiang's visualization
+         */
+        function drawDetectionBoxes(detections) {
+            detections.forEach(detection => {
+                const [x, y, width, height] = detection.bbox;
+                const label = detection.class;
+                const score = Math.round(detection.score * 100);
+                
+                // Draw bounding box
+                elements.ctx.strokeStyle = '#00ccff';  // Neon blue
+                elements.ctx.lineWidth = 2;
+                elements.ctx.shadowColor = '#00ccff';
+                elements.ctx.shadowBlur = 10;
+                elements.ctx.strokeRect(x, y, width, height);
+                
+                // Draw label background
+                const labelText = `${label} ${score}%`;
+                elements.ctx.font = '12px "JetBrains Mono", monospace';
+                const textWidth = elements.ctx.measureText(labelText).width;
+                
+                elements.ctx.fillStyle = 'rgba(0, 204, 255, 0.8)';
+                elements.ctx.fillRect(x, y - 18, textWidth + 8, 18);
+                
+                // Draw label text
+                elements.ctx.fillStyle = '#000';
+                elements.ctx.fillText(labelText, x + 4, y - 5);
+                
+                // Reset shadow
+                elements.ctx.shadowBlur = 0;
+            });
+        }
+
+        /**
+         * Update telemetry displays
+         */
+        function updateTelemetry(motionCount, detectionCount) {
+            // Update FPS
+            state.frameCount++;
+            const now = performance.now();
+            const elapsed = now - state.lastFpsTime;
+            
+            if (elapsed >= 1000) {
+                state.fps = Math.round((state.frameCount * 1000) / elapsed);
+                state.frameCount = 0;
+                state.lastFpsTime = now;
+                elements.fpsDisplay.textContent = state.fps;
+            }
+            
+            // Update active tracks count
+            state.activeTracks = motionCount + detectionCount;
+            elements.tracksDisplay.textContent = state.activeTracks;
+        }
+
+        // ============================================
+        // MAIN PROCESSING LOOP
+        // ============================================
+
+        /**
+         * Main frame processing loop
+         * Uses requestAnimationFrame for smooth rendering
+         */
+        async function processFrame() {
+            if (!elements.ctx || elements.video.paused || elements.video.ended) {
+                requestAnimationFrame(processFrame);
+                return;
+            }
+
+            // Clear canvas
+            elements.ctx.clearRect(0, 0, state.canvasWidth, state.canvasHeight);
+
+            let motionBoxes = [];
+            let detections = [];
+
+            // MOTION TRACKING ENGINE
+            // Inspired by: cam-track frame differencing
+            if (state.motionTrackingEnabled) {
+                // Get current frame data from video
+                // In Python/OpenCV: frame = cap.read()
+                elements.ctx.drawImage(elements.video, 0, 0, state.canvasWidth, state.canvasHeight);
+                const frameData = elements.ctx.getImageData(0, 0, state.canvasWidth, state.canvasHeight);
+                
+                // Detect motion using frame differencing
+                motionBoxes = detectMotion(frameData);
+                
+                // Draw motion bounding boxes
+                drawMotionBoxes(motionBoxes);
+            }
+
+            // OBJECT DETECTION ENGINE
+            // Inspired by: JunweiLiang/Object_Detection_Tracking
+            if (state.aiDetectionEnabled && !state.isModelLoading) {
+                // Run AI detection asynchronously
+                // Uses setTimeout internally to prevent blocking
+                detections = await detectObjects();
+                
+                // Draw AI detection boxes
+                drawDetectionBoxes(detections);
+            }
+
+            // Update telemetry HUD
+            updateTelemetry(motionBoxes.length, detections.length);
+
+            // Continue loop
+            requestAnimationFrame(processFrame);
+        }
+
+        // ============================================
+        // EVENT HANDLERS
+        // ============================================
+
+        /**
+         * Toggle switch handler
+         */
+        function handleToggle(toggle, stateKey) {
+            toggle.addEventListener('click', () => {
+                const isEnabled = toggle.dataset.enabled === 'true';
+                toggle.dataset.enabled = (!isEnabled).toString();
+                toggle.classList.toggle('active');
+                state[stateKey] = !isEnabled;
+            });
+        }
+
+        /**
+         * Slider handler for motion sensitivity
+         */
+        elements.motionSensitivity.addEventListener('input', (e) => {
+            const value = parseInt(e.target.value);
+            state.motionSensitivity = value;
+            elements.motionSensitivityValue.textContent = value;
+        });
+
+        /**
+         * Slider handler for confidence threshold
+         */
+        elements.confidenceThreshold.addEventListener('input', (e) => {
+            const value = parseFloat(e.target.value);
+            state.confidenceThreshold = value;
+            elements.confidenceValue.textContent = formatConfidence(value);
+        });
+
+        /**
+         * Copy to clipboard handler
+         */
+        elements.copyButtons.forEach(btn => {
+            btn.addEventListener('click', async () => {
+                const command = btn.dataset.command;
+                
+                try {
+                    await navigator.clipboard.writeText(command);
+                    btn.textContent = 'Copied!';
+                    btn.classList.add('copied');
+                    
+                    setTimeout(() => {
+                        btn.textContent = 'Copy';
+                        btn.classList.remove('copied');
+                    }, 2000);
+                } catch (err) {
+                    console.error('Copy failed:', err);
+                    btn.textContent = 'Failed';
+                    setTimeout(() => {
+                        btn.textContent = 'Copy';
+                    }, 2000);
+                }
+            });
+        });
+
+        // ============================================
+        // INITIALIZATION
+        // ============================================
+
+        /**
+         * Initialize the application
+         */
+        async function init() {
+            // Set up toggle switches
+            handleToggle(elements.motionToggle, 'motionTrackingEnabled');
+            handleToggle(elements.aiToggle, 'aiDetectionEnabled');
+
+            // Load AI model in parallel with webcam initialization
+            // This is non-blocking - the UI remains responsive
+            const modelPromise = loadModel();
+            
+            // Initialize webcam
+            await initWebcam();
+            
+            // Ensure model is loaded (if not already)
+            await modelPromise;
+        }
+
+        // Start the application when DOM is ready
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', init);
+        } else {
+            init();
+        }
+    </script>
+</body>
+</html>
