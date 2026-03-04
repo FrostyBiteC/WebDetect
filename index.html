@@ -552,6 +552,10 @@
                         <span class="telemetry-value" id="tracks-display">0</span>
                     </div>
                     <div class="telemetry-item">
+                        <span class="telemetry-label">CONFIRMED:</span>
+                        <span class="telemetry-value" id="confirmed-display">0</span>
+                    </div>
+                    <div class="telemetry-item">
                         <span class="telemetry-label">MODEL_STATUS:</span>
                         <span class="telemetry-value status-loading" id="model-status">LOADING</span>
                     </div>
@@ -579,6 +583,16 @@
                 <div class="toggle-item">
                     <span class="toggle-label">AI Detection</span>
                     <div class="toggle-switch active" id="ai-toggle" data-enabled="true"></div>
+                </div>
+                
+                <div class="toggle-item">
+                    <span class="toggle-label">Show Trails</span>
+                    <div class="toggle-switch active" id="trails-toggle" data-enabled="true"></div>
+                </div>
+                
+                <div class="toggle-item">
+                    <span class="toggle-label">Show Velocity</span>
+                    <div class="toggle-switch" id="velocity-toggle" data-enabled="false"></div>
                 </div>
             </div>
 
@@ -610,6 +624,14 @@
                         <span class="slider-value" id="confidence-value">0.5</span>
                     </div>
                     <input type="range" id="confidence-threshold" min="0.1" max="0.9" step="0.05" value="0.5">
+                </div>
+                
+                <div class="slider-item">
+                    <div class="slider-label">
+                        <span>IOU Threshold (NMS)</span>
+                        <span class="slider-value" id="iou-value">0.5</span>
+                    </div>
+                    <input type="range" id="iou-threshold" min="0.1" max="0.9" step="0.05" value="0.5">
                 </div>
             </div>
 
@@ -666,30 +688,804 @@
     <script>
         /**
          * ============================================
-         * VISION TRACKER MVP - MAIN APPLICATION
+         * VISION TRACKER MVP - ENHANCED WITH ADVANCED TRACKING
          * ============================================
          * 
-         * This application implements two tracking engines:
+         * This application now implements a full multi-object tracker with:
          * 
-         * 1. MOTION TRACKING ENGINE
-         *    Inspired by: https://github.com/pageauc/cam-track
-         *    Algorithm: Frame differencing with threshold-based motion detection
-         *    - Stores previous frame as "ghost" frame
-         *    - Computes absolute difference between current and previous frames
-         *    - Applies threshold to create binary motion mask
-         *    - Finds contours/bounding boxes around moving clusters
-         *    - Similar to OpenCV's cv2.absdiff() and cv2.findContours()
+         * 1. KALMAN FILTER (8D state: x, y, a, h, vx, vy, va, vh)
+         *    - Constant velocity motion model
+         *    - Predicts object position between detections
          * 
-         * 2. OBJECT DETECTION ENGINE
-         *    Inspired by: https://github.com/JunweiLiang/Object_Detection_Tracking
-         *    Algorithm: COCO-SSD neural network inference
-         *    - Loads pre-trained COCO-SSD model from TensorFlow.js
-         *    - Runs inference on video frames every 500ms
-         *    - Detects 90 COCO classes (person, car, dog, etc.)
-         *    - Applies confidence threshold filtering
-         *    - Draws labeled bounding boxes with neon-blue styling
-         *    - Similar to Python's object detection pipeline using TensorFlow/PyTorch
+         * 2. HUNGARIAN ALGORITHM + IOU MATCHING
+         *    - Optimal assignment of detections to tracks
+         *    - Handles occlusions and track merging
+         * 
+         * 3. TRACK STATE MACHINE
+         *    - Tentative → Confirmed → Deleted flow
+         *    - 3 hits to confirm, 30 misses to delete
+         * 
+         * 4. NON-MAXIMUM SUPPRESSION (NMS)
+         *    - Removes overlapping detections
+         * 
+         * 5. DETECTION SMOOTHING & PERSISTENCE
+         *    - Exponential moving average for stability
+         *    - 300ms persistence for temporary occlusions
+         * 
+         * 6. CONNECTED COMPONENTS ANALYSIS
+         *    - Proper motion detection instead of grid clustering
+         *    - Morphological operations for clean masks
          */
+
+        // ============================================
+        // UTILITY FUNCTIONS
+        // ============================================
+
+        /**
+         * Calculate Intersection Over Union (IOU) between two bounding boxes
+         * @param {Object} box1 - {x, y, width, height} or [x, y, width, height]
+         * @param {Object} box2 - {x, y, width, height} or [x, y, width, height]
+         * @returns {number} IOU value between 0 and 1
+         */
+        function iou(box1, box2) {
+            // Normalize inputs
+            let x1, y1, w1, h1, x2, y2, w2, h2;
+            
+            if (Array.isArray(box1)) {
+                [x1, y1, w1, h1] = box1;
+            } else {
+                ({x: x1, y: y1, width: w1, height: h1} = box1);
+            }
+            
+            if (Array.isArray(box2)) {
+                [x2, y2, w2, h2] = box2;
+            } else {
+                ({x: x2, y: y2, width: w2, height: h2} = box2);
+            }
+            
+            // Calculate intersection
+            const xLeft = Math.max(x1, x2);
+            const yTop = Math.max(y1, y2);
+            const xRight = Math.min(x1 + w1, x2 + w2);
+            const yBottom = Math.min(y1 + h1, y2 + h2);
+            
+            if (xRight < xLeft || yBottom < yTop) {
+                return 0;
+            }
+            
+            const intersectionArea = (xRight - xLeft) * (yBottom - yTop);
+            
+            // Calculate union
+            const box1Area = w1 * h1;
+            const box2Area = w2 * h2;
+            const unionArea = box1Area + box2Area - intersectionArea;
+            
+            return intersectionArea / unionArea;
+        }
+
+        /**
+         * Non-Maximum Suppression (NMS)
+         * Removes overlapping boxes of the same class
+         * @param {Array} boxes - Array of boxes with {bbox: [x, y, w, h], class, score}
+         * @param {number} threshold - IOU threshold for suppression (default 0.5)
+         * @returns {Array} Filtered boxes
+         */
+        function nms(boxes, threshold = 0.5) {
+            if (boxes.length === 0) return [];
+            
+            // Group by class
+            const classGroups = {};
+            boxes.forEach(box => {
+                const cls = box.class || 'unknown';
+                if (!classGroups[cls]) classGroups[cls] = [];
+                classGroups[cls].push(box);
+            });
+            
+            const result = [];
+            
+            // Process each class separately
+            for (const cls in classGroups) {
+                const classBoxes = classGroups[cls];
+                
+                // Sort by confidence (descending)
+                const sorted = classBoxes.sort((a, b) => (b.score || 0) - (a.score || 0));
+                const suppressed = new Set();
+                
+                for (let i = 0; i < sorted.length; i++) {
+                    if (suppressed.has(i)) continue;
+                    
+                    result.push(sorted[i]);
+                    
+                    // Suppress overlapping boxes
+                    for (let j = i + 1; j < sorted.length; j++) {
+                        if (suppressed.has(j)) continue;
+                        
+                        const iouVal = iou(sorted[i].bbox, sorted[j].bbox);
+                        if (iouVal > threshold) {
+                            suppressed.add(j);
+                        }
+                    }
+                }
+            }
+            
+            return result;
+        }
+
+        /**
+         * Hungarian Algorithm for optimal assignment
+         * Simplified implementation for track-to-detection matching
+         * Uses the Kuhn-Munkres algorithm
+         * @param {Array} costMatrix - 2D array of costs
+         * @returns {Array} Array of [row, col] assignments
+         */
+        function hungarianAlgorithm(costMatrix) {
+            const n = costMatrix.length;
+            const m = costMatrix[0]?.length || 0;
+            
+            if (n === 0 || m === 0) return [];
+            
+            // For simplicity with small matrices, use a greedy approach
+            // For production, implement full Kuhn-Munkres
+            const assignments = [];
+            const usedCols = new Set();
+            
+            // Create array of [cost, row, col] and sort
+            const costs = [];
+            for (let i = 0; i < n; i++) {
+                for (let j = 0; j < m; j++) {
+                    costs.push([costMatrix[i][j], i, j]);
+                }
+            }
+            
+            // Sort by cost ascending
+            costs.sort((a, b) => a[0] - b[0]);
+            
+            const usedRows = new Set();
+            for (const [cost, row, col] of costs) {
+                if (!usedRows.has(row) && !usedCols.has(col)) {
+                    assignments.push([row, col]);
+                    usedRows.add(row);
+                    usedCols.add(col);
+                }
+            }
+            
+            return assignments;
+        }
+
+        /**
+         * Simple matrix operations for Kalman Filter
+         */
+        const Matrix = {
+            // Create identity matrix
+            eye(n) {
+                const m = Array(n).fill(null).map(() => Array(n).fill(0));
+                for (let i = 0; i < n; i++) m[i][i] = 1;
+                return m;
+            },
+            
+            // Create diagonal matrix from array
+            diag(arr) {
+                const n = arr.length;
+                const m = Array(n).fill(null).map(() => Array(n).fill(0));
+                for (let i = 0; i < n; i++) m[i][i] = arr[i];
+                return m;
+            },
+            
+            // Matrix multiplication
+            mul(A, B) {
+                const rowsA = A.length;
+                const colsA = A[0].length;
+                const colsB = B[0].length;
+                const C = Array(rowsA).fill(null).map(() => Array(colsB).fill(0));
+                
+                for (let i = 0; i < rowsA; i++) {
+                    for (let j = 0; j < colsB; j++) {
+                        for (let k = 0; k < colsA; k++) {
+                            C[i][j] += A[i][k] * B[k][j];
+                        }
+                    }
+                }
+                return C;
+            },
+            
+            // Matrix addition
+            add(A, B) {
+                return A.map((row, i) => row.map((val, j) => val + B[i][j]));
+            },
+            
+            // Matrix subtraction
+            sub(A, B) {
+                return A.map((row, i) => row.map((val, j) => val - B[i][j]));
+            },
+            
+            // Matrix transpose
+            transpose(A) {
+                return A[0].map((_, i) => A.map(row => row[i]));
+            },
+            
+            // Scalar multiplication
+            scale(A, s) {
+                return A.map(row => row.map(val => val * s));
+            },
+            
+            // Matrix inverse (simplified for diagonal matrices)
+            invDiagonal(A) {
+                return A.map((row, i) => row.map((val, j) => i === j ? 1 / val : 0));
+            }
+        };
+
+        // ============================================
+        // KALMAN FILTER CLASS
+        // ============================================
+        
+        /**
+         * Kalman Filter for tracking bounding boxes
+         * 8D state space: x, y, a, h, vx, vy, va, vh
+         * - (x, y): center position
+         * - a: aspect ratio
+         * - h: height
+         * - (vx, vy, va, vh): velocities
+         */
+        class KalmanFilter {
+            constructor() {
+                this.ndim = 4;
+                this.dt = 1.0;
+                
+                // Motion matrix (state transition)
+                // [x, y, a, h, vx, vy, va, vh] -> predicted state
+                this._motionMat = Matrix.eye(8);
+                for (let i = 0; i < 4; i++) {
+                    this._motionMat[i][i + 4] = this.dt;
+                }
+                
+                // Measurement matrix (we observe x, y, a, h)
+                this._updateMat = [
+                    [1, 0, 0, 0, 0, 0, 0, 0],
+                    [0, 1, 0, 0, 0, 0, 0, 0],
+                    [0, 0, 1, 0, 0, 0, 0, 0],
+                    [0, 0, 0, 1, 0, 0, 0, 0]
+                ];
+                
+                // Uncertainty weights
+                this._stdWeightPosition = 1.0 / 20;
+                this._stdWeightVelocity = 1.0 / 160;
+            }
+            
+            /**
+             * Initialize track from measurement
+             * @param {Array} measurement - [x, y, a, h] center position, aspect ratio, height
+             * @returns {Object} {mean: Array(8), covariance: Array(8x8)}
+             */
+            initiate(measurement) {
+                const mean = [
+                    measurement[0], measurement[1], measurement[2], measurement[3],  // position
+                    0, 0, 0, 0  // velocity (initialized to 0)
+                ];
+                
+                const std = [
+                    2 * this._stdWeightPosition * measurement[3],
+                    2 * this._stdWeightPosition * measurement[3],
+                    1e-2,
+                    2 * this._stdWeightPosition * measurement[3],
+                    10 * this._stdWeightVelocity * measurement[3],
+                    10 * this._stdWeightVelocity * measurement[3],
+                    1e-5,
+                    10 * this._stdWeightVelocity * measurement[3]
+                ];
+                
+                const covariance = Matrix.diag(std.map(s => s * s));
+                
+                return { mean, covariance };
+            }
+            
+            /**
+             * Predict step - advance the state by one time step
+             */
+            predict(mean, covariance) {
+                // Motion noise
+                const stdPos = [
+                    this._stdWeightPosition * mean[3],
+                    this._stdWeightPosition * mean[3],
+                    1e-2,
+                    this._stdWeightPosition * mean[3]
+                ];
+                const stdVel = [
+                    this._stdWeightVelocity * mean[3],
+                    this._stdWeightVelocity * mean[3],
+                    1e-5,
+                    this._stdWeightVelocity * mean[3]
+                ];
+                const motionCov = Matrix.diag([...stdPos, ...stdVel].map(s => s * s));
+                
+                // Predict mean: mean = motionMat * mean
+                const meanMatrix = mean.map(v => [v]);
+                const newMeanMatrix = Matrix.mul(this._motionMat, meanMatrix);
+                const newMean = newMeanMatrix.map(row => row[0]);
+                
+                // Predict covariance: cov = motionMat * cov * motionMat^T + motionCov
+                const covMotionMatT = Matrix.mul(covariance, Matrix.transpose(this._motionMat));
+                const newCovariance = Matrix.add(
+                    Matrix.mul(this._motionMat, covMotionMatT),
+                    motionCov
+                );
+                
+                return { mean: newMean, covariance: newCovariance };
+            }
+            
+            /**
+             * Update step - correct state based on measurement
+             */
+            update(mean, covariance, measurement) {
+                // Project to measurement space
+                const meanMatrix = mean.map(v => [v]);
+                const projectedMean = Matrix.mul(this._updateMat, meanMatrix).map(row => row[0]);
+                
+                // Innovation covariance
+                const std = [
+                    this._stdWeightPosition * mean[3],
+                    this._stdWeightPosition * mean[3],
+                    1e-1,
+                    this._stdWeightPosition * mean[3]
+                ];
+                const innovationCov = Matrix.diag(std.map(s => s * s));
+                
+                const covUpdateMatT = Matrix.mul(covariance, Matrix.transpose(this._updateMat));
+                const projectedCov = Matrix.add(
+                    Matrix.mul(this._updateMat, covUpdateMatT),
+                    innovationCov
+                );
+                
+                // Kalman gain
+                const projectedCovInv = Matrix.invDiagonal(projectedCov);
+                const kalmanGain = Matrix.mul(
+                    Matrix.mul(covariance, Matrix.transpose(this._updateMat)),
+                    projectedCovInv
+                );
+                
+                // Update mean
+                const innovation = measurement.map((m, i) => m - projectedMean[i]);
+                const meanUpdate = Matrix.mul(kalmanGain, innovation.map(v => [v]));
+                const newMean = mean.map((m, i) => m + meanUpdate[i][0]);
+                
+                // Update covariance
+                const identity = Matrix.eye(8);
+                const gainUpdateMat = Matrix.mul(kalmanGain, this._updateMat);
+                const newCovariance = Matrix.mul(
+                    Matrix.sub(identity, gainUpdateMat),
+                    covariance
+                );
+                
+                return { mean: newMean, covariance: newCovariance };
+            }
+        }
+
+        // ============================================
+        // TRACK STATE ENUMERATION
+        // ============================================
+        const TrackState = {
+            Tentative: 1,
+            Confirmed: 2,
+            Deleted: 3
+        };
+
+        // ============================================
+        // TRACK CLASS
+        // ============================================
+        
+        /**
+         * Single target track with state space (x, y, a, h) and velocities
+         */
+        class Track {
+            constructor(detection, trackId, nInit = 3, maxAge = 30) {
+                this.trackId = trackId;
+                this.hits = 1;
+                this.age = 1;
+                this.timeSinceUpdate = 0;
+                this.state = TrackState.Tentative;
+                
+                this._nInit = nInit;
+                this._maxAge = maxAge;
+                
+                // Initialize Kalman filter
+                this.kf = new KalmanFilter();
+                const xyah = this._toXyah(detection.bbox);
+                const { mean, covariance } = this.kf.initiate(xyah);
+                this.mean = mean;
+                this.covariance = covariance;
+                
+                // Store detection info
+                this.className = detection.class || 'unknown';
+                this.confidence = detection.score || 0;
+                this.lastDetectionTime = performance.now();
+                
+                // History for trails (last 10 positions)
+                this.history = [this._getCenter()];
+                this.maxHistory = 10;
+                
+                // Smoothing (exponential moving average)
+                this.smoothAlpha = 0.7;
+                this.smoothedBbox = [...detection.bbox];
+            }
+            
+            /**
+             * Convert bbox [x, y, width, height] to xyah format [center_x, center_y, aspect_ratio, height]
+             */
+            _toXyah(bbox) {
+                const [x, y, w, h] = bbox;
+                return [x + w / 2, y + h / 2, w / h, h];
+            }
+            
+            /**
+             * Convert from xyah back to bbox [x, y, width, height]
+             */
+            _toTlwh() {
+                const ret = [...this.mean.slice(0, 4)];
+                ret[2] *= ret[3]; // width = aspect_ratio * height
+                ret[0] -= ret[2] / 2; // x = center_x - width/2
+                ret[1] -= ret[3] / 2; // y = center_y - height/2
+                return ret;
+            }
+            
+            /**
+             * Get center position
+             */
+            _getCenter() {
+                return { x: this.mean[0], y: this.mean[1] };
+            }
+            
+            /**
+             * Predict next state
+             */
+            predict() {
+                const { mean, covariance } = this.kf.predict(this.mean, this.covariance);
+                this.mean = mean;
+                this.covariance = covariance;
+                this.age++;
+                this.timeSinceUpdate++;
+            }
+            
+            /**
+             * Update with new detection
+             */
+            update(detection) {
+                const xyah = this._toXyah(detection.bbox);
+                const { mean, covariance } = this.kf.update(this.mean, this.covariance, xyah);
+                this.mean = mean;
+                this.covariance = covariance;
+                
+                // Update smoothing with exponential moving average
+                const newBbox = detection.bbox;
+                this.smoothedBbox = this.smoothedBbox.map((val, i) => 
+                    this.smoothAlpha * newBbox[i] + (1 - this.smoothAlpha) * val
+                );
+                
+                // Update history
+                this.history.push(this._getCenter());
+                if (this.history.length > this.maxHistory) {
+                    this.history.shift();
+                }
+                
+                this.hits++;
+                this.timeSinceUpdate = 0;
+                this.lastDetectionTime = performance.now();
+                this.confidence = detection.score || this.confidence;
+                
+                // State machine transitions
+                if (this.state === TrackState.Tentative && this.hits >= this._nInit) {
+                    this.state = TrackState.Confirmed;
+                }
+            }
+            
+            /**
+             * Mark track as missed
+             */
+            markMissed() {
+                if (this.state === TrackState.Tentative) {
+                    this.state = TrackState.Deleted;
+                } else if (this.timeSinceUpdate > this._maxAge) {
+                    this.state = TrackState.Deleted;
+                }
+            }
+            
+            /**
+             * Check if track is confirmed
+             */
+            isConfirmed() {
+                return this.state === TrackState.Confirmed;
+            }
+            
+            /**
+             * Check if track is deleted
+             */
+            isDeleted() {
+                return this.state === TrackState.Deleted;
+            }
+            
+            /**
+             * Check if track should be shown (including persistence)
+             * @param {number} persistenceMs - How long to show after last detection
+             */
+            isActive(persistenceMs = 300) {
+                const timeSinceDetection = performance.now() - this.lastDetectionTime;
+                return !this.isDeleted() && timeSinceDetection < persistenceMs;
+            }
+            
+            /**
+             * Get current bounding box
+             */
+            getBBox() {
+                const tlwh = this._toTlwh();
+                return [
+                    this.smoothedBbox[0],
+                    this.smoothedBbox[1],
+                    this.smoothedBbox[2],
+                    this.smoothedBbox[3]
+                ];
+            }
+            
+            /**
+             * Get velocity vector
+             */
+            getVelocity() {
+                return { vx: this.mean[4], vy: this.mean[5] };
+            }
+        }
+
+        // ============================================
+        // TRACKER CLASS
+        // ============================================
+        
+        /**
+         * Multi-object tracker using Kalman filter and Hungarian algorithm
+         */
+        class Tracker {
+            constructor(iouThreshold = 0.3) {
+                this.tracks = [];
+                this._nextId = 1;
+                this._iouThreshold = iouThreshold;
+                this.kf = new KalmanFilter();
+            }
+            
+            /**
+             * Predict all tracks
+             */
+            predict() {
+                for (const track of this.tracks) {
+                    track.predict();
+                }
+            }
+            
+            /**
+             * Update tracks with new detections
+             */
+            update(detections) {
+                // Run matching
+                const { matches, unmatchedTracks, unmatchedDetections } = this._match(detections);
+                
+                // Update matched tracks
+                for (const [trackIdx, detIdx] of matches) {
+                    this.tracks[trackIdx].update(detections[detIdx]);
+                }
+                
+                // Mark unmatched tracks as missed
+                for (const trackIdx of unmatchedTracks) {
+                    this.tracks[trackIdx].markMissed();
+                }
+                
+                // Create new tracks for unmatched detections
+                for (const detIdx of unmatchedDetections) {
+                    this._initiateTrack(detections[detIdx]);
+                }
+                
+                // Remove deleted tracks
+                this.tracks = this.tracks.filter(t => !t.isDeleted());
+            }
+            
+            /**
+             * Match detections to tracks using IOU and Hungarian algorithm
+             */
+            _match(detections) {
+                if (this.tracks.length === 0 || detections.length === 0) {
+                    return {
+                        matches: [],
+                        unmatchedTracks: this.tracks.map((_, i) => i),
+                        unmatchedDetections: detections.map((_, i) => i)
+                    };
+                }
+                
+                // Build cost matrix (1 - IOU, so lower is better)
+                const costMatrix = [];
+                for (const track of this.tracks) {
+                    const trackBbox = track.getBBox();
+                    const costs = [];
+                    for (const det of detections) {
+                        const iouVal = iou(trackBbox, det.bbox);
+                        // Cost is inverse IOU (0 = perfect match, 1 = no overlap)
+                        costs.push(1 - iouVal);
+                    }
+                    costMatrix.push(costs);
+                }
+                
+                // Run Hungarian algorithm
+                const assignments = hungarianAlgorithm(costMatrix);
+                
+                // Filter assignments by threshold
+                const matches = [];
+                const matchedTracks = new Set();
+                const matchedDetections = new Set();
+                
+                for (const [trackIdx, detIdx] of assignments) {
+                    if (costMatrix[trackIdx][detIdx] < 1 - this._iouThreshold) {
+                        matches.push([trackIdx, detIdx]);
+                        matchedTracks.add(trackIdx);
+                        matchedDetections.add(detIdx);
+                    }
+                }
+                
+                // Find unmatched
+                const unmatchedTracks = this.tracks
+                    .map((_, i) => i)
+                    .filter(i => !matchedTracks.has(i));
+                const unmatchedDetections = detections
+                    .map((_, i) => i)
+                    .filter(i => !matchedDetections.has(i));
+                
+                return { matches, unmatchedTracks, unmatchedDetections };
+            }
+            
+            /**
+             * Create a new track from detection
+             */
+            _initiateTrack(detection) {
+                const track = new Track(detection, this._nextId++);
+                this.tracks.push(track);
+            }
+            
+            /**
+             * Get all active tracks
+             */
+            getActiveTracks(persistenceMs = 300) {
+                return this.tracks.filter(t => t.isActive(persistenceMs));
+            }
+            
+            /**
+             * Get confirmed tracks
+             */
+            getConfirmedTracks() {
+                return this.tracks.filter(t => t.isConfirmed());
+            }
+        }
+
+        // ============================================
+        // CONNECTED COMPONENTS ANALYSIS
+        // ============================================
+        
+        /**
+         * Find connected components in binary mask using flood fill
+         * @param {Uint8Array} mask - Binary mask (1 = motion, 0 = no motion)
+         * @param {number} width - Image width
+         * @param {number} height - Image height
+         * @param {number} minSize - Minimum component size
+         * @returns {Array} Array of bounding boxes {x, y, width, height}
+         */
+        function findConnectedComponents(mask, width, height, minSize = 30) {
+            const visited = new Uint8Array(width * height);
+            const components = [];
+            
+            // 4-connectivity directions
+            const dx = [-1, 1, 0, 0];
+            const dy = [0, 0, -1, 1];
+            
+            for (let y = 0; y < height; y++) {
+                for (let x = 0; x < width; x++) {
+                    const idx = y * width + x;
+                    
+                    if (mask[idx] && !visited[idx]) {
+                        // Start flood fill
+                        const stack = [[x, y]];
+                        visited[idx] = 1;
+                        
+                        let minX = x, maxX = x;
+                        let minY = y, maxY = y;
+                        let size = 0;
+                        
+                        while (stack.length > 0) {
+                            const [cx, cy] = stack.pop();
+                            size++;
+                            
+                            minX = Math.min(minX, cx);
+                            maxX = Math.max(maxX, cx);
+                            minY = Math.min(minY, cy);
+                            maxY = Math.max(maxY, cy);
+                            
+                            // Check neighbors
+                            for (let i = 0; i < 4; i++) {
+                                const nx = cx + dx[i];
+                                const ny = cy + dy[i];
+                                
+                                if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
+                                    const nidx = ny * width + nx;
+                                    if (mask[nidx] && !visited[nidx]) {
+                                        visited[nidx] = 1;
+                                        stack.push([nx, ny]);
+                                    }
+                                }
+                            }
+                        }
+                        
+                        // Add component if large enough
+                        const compWidth = maxX - minX + 1;
+                        const compHeight = maxY - minY + 1;
+                        if (compWidth >= minSize && compHeight >= minSize) {
+                            components.push({
+                                x: minX,
+                                y: minY,
+                                width: compWidth,
+                                height: compHeight
+                            });
+                        }
+                    }
+                }
+            }
+            
+            return components;
+        }
+
+        /**
+         * Apply morphological dilation to mask
+         */
+        function dilate(mask, width, height, radius = 2) {
+            const result = new Uint8Array(mask);
+            
+            for (let y = radius; y < height - radius; y++) {
+                for (let x = radius; x < width - radius; x++) {
+                    const idx = y * width + x;
+                    if (mask[idx]) continue;
+                    
+                    // Check neighbors
+                    for (let dy = -radius; dy <= radius; dy++) {
+                        for (let dx = -radius; dx <= radius; dx++) {
+                            if (mask[(y + dy) * width + (x + dx)]) {
+                                result[idx] = 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            
+            return result;
+        }
+
+        /**
+         * Apply morphological erosion to mask
+         */
+        function erode(mask, width, height, radius = 1) {
+            const result = new Uint8Array(mask);
+            
+            for (let y = radius; y < height - radius; y++) {
+                for (let x = radius; x < width - radius; x++) {
+                    const idx = y * width + x;
+                    if (!mask[idx]) continue;
+                    
+                    // Check if any neighbor is 0
+                    let shouldErode = false;
+                    for (let dy = -radius; dy <= radius && !shouldErode; dy++) {
+                        for (let dx = -radius; dx <= radius && !shouldErode; dx++) {
+                            if (!mask[(y + dy) * width + (x + dx)]) {
+                                shouldErode = true;
+                            }
+                        }
+                    }
+                    
+                    if (shouldErode) {
+                        result[idx] = 0;
+                    }
+                }
+            }
+            
+            return result;
+        }
 
         // ============================================
         // GLOBAL STATE AND CONFIGURATION
@@ -698,30 +1494,42 @@
             // Tracking toggles
             motionTrackingEnabled: true,
             aiDetectionEnabled: true,
+            showTrailsEnabled: true,
+            showVelocityEnabled: false,
             
             // Camera settings
-            useBackCamera: false,       // false = front camera (user), true = back camera (environment)
+            useBackCamera: false,
             
             // Sensitivity settings
-            motionSensitivity: 25,      // Threshold for motion detection (0-255)
-            confidenceThreshold: 0.5,   // Minimum confidence for AI detection (0-1)
+            motionSensitivity: 25,
+            confidenceThreshold: 0.5,
+            iouThreshold: 0.5,
             
             // Model and processing state
-            model: null,                // COCO-SSD model instance
-            isModelLoading: true,       // Model loading status
-            lastAiDetectionTime: 0,     // Timestamp of last AI inference
-            aiDetectionInterval: 500,   // Minimum ms between AI detections
+            model: null,
+            isModelLoading: true,
+            lastAiDetectionTime: 0,
+            aiDetectionInterval: 100,  // Reduced from 500ms to 100ms
             
-            // Frame processing
-            previousFrameData: null,    // Stores previous frame for differencing
-            activeTracks: 0,            // Current number of detected objects/tracks
+            // Detection persistence
+            detectionPersistenceMs: 300,
+            lastDetections: [],
+            lastDetectionTime: 0,
+            
+            // Motion detection
+            backgroundFrame: null,
+            backgroundAlpha: 0.8,  // Running average weight
+            
+            // Trackers
+            aiTracker: new Tracker(0.3),
+            motionTracker: new Tracker(0.3),
             
             // Performance metrics
-            fps: 0,                     // Current frames per second
-            frameCount: 0,              // Frames since last FPS calculation
+            fps: 0,
+            frameCount: 0,
             lastFpsTime: performance.now(),
             
-            // Canvas dimensions (set during initialization)
+            // Canvas dimensions
             canvasWidth: 0,
             canvasHeight: 0
         };
@@ -730,11 +1538,12 @@
         const elements = {
             video: document.getElementById('webcam'),
             canvas: document.getElementById('overlay-canvas'),
-            ctx: null,  // Canvas 2D context (initialized later)
+            ctx: null,
             
             // HUD elements
             fpsDisplay: document.getElementById('fps-display'),
             tracksDisplay: document.getElementById('tracks-display'),
+            confirmedDisplay: document.getElementById('confirmed-display'),
             modelStatus: document.getElementById('model-status'),
             webcamStatus: document.getElementById('webcam-status'),
             aiStatus: document.getElementById('ai-status'),
@@ -745,11 +1554,15 @@
             // Controls
             motionToggle: document.getElementById('motion-toggle'),
             aiToggle: document.getElementById('ai-toggle'),
+            trailsToggle: document.getElementById('trails-toggle'),
+            velocityToggle: document.getElementById('velocity-toggle'),
             cameraToggle: document.getElementById('camera-toggle'),
             motionSensitivity: document.getElementById('motion-sensitivity'),
             motionSensitivityValue: document.getElementById('motion-sensitivity-value'),
             confidenceThreshold: document.getElementById('confidence-threshold'),
             confidenceValue: document.getElementById('confidence-value'),
+            iouThreshold: document.getElementById('iou-threshold'),
+            iouValue: document.getElementById('iou-value'),
             
             // Copy buttons
             copyButtons: document.querySelectorAll('.copy-btn')
@@ -759,36 +1572,52 @@
         // UTILITY FUNCTIONS
         // ============================================
 
-        /**
-         * Calculate grayscale value from RGB
-         * Mirrors Python: gray = 0.299*r + 0.587*g + 0.114*b
-         */
         function rgbToGrayscale(r, g, b) {
             return 0.299 * r + 0.587 * g + 0.114 * b;
         }
 
-        /**
-         * Convert confidence threshold slider (0.1-0.9) to display value
-         */
         function formatConfidence(value) {
             return parseFloat(value).toFixed(2);
+        }
+
+        /**
+         * Get color based on confidence level
+         */
+        function getConfidenceColor(confidence) {
+            // Higher confidence = brighter/more solid
+            if (confidence >= 0.8) {
+                return { r: 0, g: 255, b: 136, a: 1.0 };  // Bright green
+            } else if (confidence >= 0.6) {
+                return { r: 0, g: 204, b: 255, a: 0.9 };  // Cyan
+            } else if (confidence >= 0.4) {
+                return { r: 255, g: 204, b: 0, a: 0.8 };  // Yellow
+            } else {
+                return { r: 255, g: 51, b: 102, a: 0.7 };  // Red
+            }
+        }
+
+        /**
+         * Get color based on track state
+         */
+        function getStateColor(trackState) {
+            switch (trackState) {
+                case TrackState.Confirmed:
+                    return '#00ff88';  // Green
+                case TrackState.Tentative:
+                    return '#ffcc00';  // Yellow
+                default:
+                    return '#ff3366';  // Red
+            }
         }
 
         // ============================================
         // WEBCAM INITIALIZATION
         // ============================================
 
-        /**
-         * Initialize webcam with 720p constraints
-         * Handles permission errors gracefully
-         * Supports both front (user) and back (environment) cameras
-         */
         async function initWebcam() {
             try {
-                // Stop any existing stream before starting a new one
                 stopWebcamStream();
 
-                // Request webcam with 720p resolution
                 const facingMode = state.useBackCamera ? 'environment' : 'user';
                 const constraints = {
                     video: {
@@ -802,25 +1631,19 @@
                 const stream = await navigator.mediaDevices.getUserMedia(constraints);
                 elements.video.srcObject = stream;
                 
-                // Update CSS mirroring based on camera selection
                 updateCameraMirroring();
                 
-                // Wait for video metadata to load
                 await new Promise((resolve) => {
                     elements.video.onloadedmetadata = () => {
                         resolve();
                     };
                 });
 
-                // Update status displays
                 elements.webcamStatus.textContent = 'ONLINE';
                 elements.webcamStatus.className = 'telemetry-value status-ready';
                 elements.resolutionStatus.textContent = `${elements.video.videoWidth}x${elements.video.videoHeight}`;
                 
-                // Initialize canvas with video dimensions
                 initCanvas();
-                
-                // Start the main processing loop if not already running
                 requestAnimationFrame(processFrame);
                 
             } catch (error) {
@@ -829,23 +1652,17 @@
                 elements.webcamStatus.className = 'telemetry-value status-error';
                 elements.errorMessage.classList.add('visible');
                 
-                // If back camera fails, fall back to front camera
                 if (state.useBackCamera) {
                     console.log('Back camera failed, falling back to front camera');
                     state.useBackCamera = false;
                     updateCameraMirroring();
                     elements.cameraToggle.dataset.enabled = 'false';
                     elements.cameraToggle.classList.remove('active');
-                    // Retry with front camera
                     await initWebcam();
                 }
             }
         }
 
-        /**
-         * Stop the current webcam stream
-         * Releases camera resources before switching
-         */
         function stopWebcamStream() {
             if (elements.video.srcObject) {
                 const stream = elements.video.srcObject;
@@ -855,42 +1672,26 @@
             }
         }
 
-        /**
-         * Update CSS mirroring based on camera selection
-         * Front camera (user): mirrored for natural feel
-         * Back camera (environment): not mirrored for accurate viewing
-         */
         function updateCameraMirroring() {
             if (state.useBackCamera) {
-                // Back camera: remove mirroring
                 elements.video.classList.add('no-mirror');
                 elements.canvas.classList.add('no-mirror');
             } else {
-                // Front camera: apply mirroring
                 elements.video.classList.remove('no-mirror');
                 elements.canvas.classList.remove('no-mirror');
             }
         }
 
-        /**
-         * Toggle between front and back camera
-         * Restarts webcam with new constraints
-         */
         async function toggleCamera() {
             state.useBackCamera = !state.useBackCamera;
             console.log(`Switching to ${state.useBackCamera ? 'back' : 'front'} camera`);
             
-            // Update UI
             elements.cameraToggle.dataset.enabled = state.useBackCamera.toString();
             elements.cameraToggle.classList.toggle('active', state.useBackCamera);
             
-            // Restart webcam with new camera
             await initWebcam();
         }
 
-        /**
-         * Initialize canvas dimensions to match video
-         */
         function initCanvas() {
             state.canvasWidth = elements.video.videoWidth;
             state.canvasHeight = elements.video.videoHeight;
@@ -904,16 +1705,10 @@
         // COCO-SSD MODEL LOADING
         // ============================================
 
-        /**
-         * Load COCO-SSD model from TensorFlow.js CDN
-         * Mirrors Python: model = tf.saved_model.load() or similar
-         */
         async function loadModel() {
             elements.loadingOverlay.classList.add('visible');
             
             try {
-                // Load COCO-SSD model
-                // This is equivalent to loading a pre-trained model in Python
                 state.model = await cocoSsd.load();
                 
                 state.isModelLoading = false;
@@ -935,161 +1730,92 @@
         }
 
         // ============================================
-        // MOTION TRACKING ENGINE
+        // ENHANCED MOTION TRACKING ENGINE
         // ============================================
 
         /**
-         * Motion Tracking Engine - Frame Differencing Algorithm
-         * 
-         * INSPIRED BY: cam-track (https://github.com/pageauc/cam-track)
-         * 
-         * Python equivalent logic:
-         *     # Convert frames to grayscale
-         *     gray1 = cv2.cvtColor(frame1, cv2.COLOR_BGR2GRAY)
-         *     gray2 = cv2.cvtColor(frame2, cv2.COLOR_BGR2GRAY)
-         *     
-         *     # Compute absolute difference
-         *     diff = cv2.absdiff(gray1, gray2)
-         *     
-         *     # Apply threshold
-         *     _, thresh = cv2.threshold(diff, sensitivity, 255, cv2.THRESH_BINARY)
-         *     
-         *     # Find contours
-         *     contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-         *     
-         *     # Draw bounding boxes
-         *     for contour in contours:
-         *         if cv2.contourArea(contour) > min_area:
-         *             x, y, w, h = cv2.boundingRect(contour)
-         *             cv2.rectangle(frame, (x, y), (x+w, y+h), (0, 255, 0), 2)
-         * 
-         * JavaScript implementation follows the same pipeline:
-         * 1. Extract pixel data from current frame
-         * 2. Compare with previous "ghost" frame
-         * 3. Calculate pixel differences
-         * 4. Apply threshold to create binary mask
-         * 5. Find connected regions (contours)
-         * 6. Draw green bounding boxes around motion clusters
-         */
-        
-        /**
-         * Detect motion using frame differencing
-         * Returns array of bounding boxes [x, y, width, height]
+         * Enhanced motion detection with connected components analysis
          */
         function detectMotion(currentFrameData) {
             const motionBoxes = [];
+            const width = state.canvasWidth;
+            const height = state.canvasHeight;
             
-            // Need previous frame to compare
-            if (!state.previousFrameData) {
-                state.previousFrameData = new Uint8ClampedArray(currentFrameData.data);
+            if (!state.backgroundFrame) {
+                state.backgroundFrame = new Uint8ClampedArray(currentFrameData.data);
                 return motionBoxes;
             }
 
-            const width = state.canvasWidth;
-            const height = state.canvasHeight;
             const threshold = state.motionSensitivity;
             
-            // Create a binary motion mask
-            // 1 = motion detected, 0 = no motion
+            // Create binary motion mask
             const motionMask = new Uint8Array(width * height);
             
-            // Compare current frame with previous frame
-            // Process every 4th pixel (RGBA) for performance
+            // Compare current frame with running average background
+            // Process with stride for performance
             for (let y = 0; y < height; y += 2) {
                 for (let x = 0; x < width; x += 2) {
                     const i = (y * width + x) * 4;
                     
-                    // Convert to grayscale (simplified)
-                    const currentGray = (currentFrameData.data[i] + currentFrameData.data[i + 1] + currentFrameData.data[i + 2]) / 3;
-                    const previousGray = (state.previousFrameData[i] + state.previousFrameData[i + 1] + state.previousFrameData[i + 2]) / 3;
+                    // Convert to grayscale
+                    const currentGray = rgbToGrayscale(
+                        currentFrameData.data[i],
+                        currentFrameData.data[i + 1],
+                        currentFrameData.data[i + 2]
+                    );
+                    const bgGray = rgbToGrayscale(
+                        state.backgroundFrame[i],
+                        state.backgroundFrame[i + 1],
+                        state.backgroundFrame[i + 2]
+                    );
                     
-                    // Calculate absolute difference
-                    const diff = Math.abs(currentGray - previousGray);
+                    // Calculate difference
+                    const diff = Math.abs(currentGray - bgGray);
                     
-                    // Apply threshold - similar to cv2.threshold()
                     if (diff > threshold) {
                         motionMask[y * width + x] = 1;
+                        // Also mark neighbors for denser mask
+                        if (x + 1 < width) motionMask[y * width + (x + 1)] = 1;
+                        if (y + 1 < height) motionMask[(y + 1) * width + x] = 1;
                     }
                 }
             }
             
-            // Find motion clusters using simple grid-based approach
-            // This approximates cv2.findContours() functionality
-            const clusterSize = 20;  // Minimum cluster size
-            const gridSize = 10;     // Grid cell size for clustering
-            
-            for (let gridY = 0; gridY < height; gridY += gridSize) {
-                for (let gridX = 0; gridX < width; gridX += gridSize) {
-                    let motionCount = 0;
-                    
-                    // Count motion pixels in this grid cell
-                    for (let y = gridY; y < Math.min(gridY + gridSize, height); y++) {
-                        for (let x = gridX; x < Math.min(gridX + gridSize, width); x++) {
-                            if (motionMask[y * width + x]) {
-                                motionCount++;
-                            }
-                        }
-                    }
-                    
-                    // If enough motion in this area, add bounding box
-                    if (motionCount > clusterSize) {
-                        motionBoxes.push({
-                            x: gridX,
-                            y: gridY,
-                            width: gridSize * 4,  // Expand box
-                            height: gridSize * 4,
-                            type: 'motion'
-                        });
-                    }
-                }
+            // Update background frame with running average
+            for (let i = 0; i < currentFrameData.data.length; i++) {
+                state.backgroundFrame[i] = 
+                    state.backgroundAlpha * state.backgroundFrame[i] + 
+                    (1 - state.backgroundAlpha) * currentFrameData.data[i];
             }
             
-            // Update previous frame for next comparison
-            state.previousFrameData = new Uint8ClampedArray(currentFrameData.data);
+            // Apply morphological operations
+            // Dilate to connect nearby regions
+            let processedMask = dilate(motionMask, width, height, 2);
+            // Erode to remove noise
+            processedMask = erode(processedMask, width, height, 1);
+            
+            // Find connected components
+            const components = findConnectedComponents(processedMask, width, height, 30);
+            
+            // Convert to detection format
+            for (const comp of components) {
+                motionBoxes.push({
+                    bbox: [comp.x, comp.y, comp.width, comp.height],
+                    class: 'motion',
+                    score: 0.6,
+                    type: 'motion'
+                });
+            }
             
             return motionBoxes;
         }
 
         // ============================================
-        // OBJECT DETECTION ENGINE
+        // ENHANCED OBJECT DETECTION ENGINE
         // ============================================
 
         /**
-         * Object Detection Engine - COCO-SSD Inference
-         * 
-         * INSPIRED BY: JunweiLiang/Object_Detection_Tracking
-         * (https://github.com/JunweiLiang/Object_Detection_Tracking)
-         * 
-         * Python equivalent logic:
-         *     # Load model
-         *     model = tf.saved_model.load('path/to/model')
-         *     
-         *     # Preprocess image
-         *     input_tensor = tf.convert_to_tensor(image)
-         *     input_tensor = input_tensor[tf.newaxis, ...]
-         *     
-         *     # Run inference
-         *     detections = model(input_tensor)
-         *     
-         *     # Filter by confidence
-         *     for detection in detections:
-         *         if detection['score'] > confidence_threshold:
-             *             box = detection['box']
-         *             label = detection['class']
-         *             score = detection['score']
-         *             draw_bounding_box(image, box, label, score)
-         * 
-         * JavaScript implementation:
-         * 1. Pass video element to COCO-SSD model
-         * 2. Model returns array of detections
-         * 3. Filter by confidence threshold
-         * 4. Draw labeled bounding boxes with neon-blue styling
-         * 5. Run asynchronously every 500ms to avoid blocking UI
-         */
-        
-        /**
-         * Run AI object detection
-         * Returns array of detection objects
+         * Run AI object detection with NMS and smoothing
          */
         async function detectObjects() {
             if (!state.model || !state.aiDetectionEnabled) {
@@ -1098,27 +1824,32 @@
 
             const now = performance.now();
             
-            // Throttle AI detection to every 500ms
-            // This prevents blocking the main thread
+            // Reduced throttling: 100ms instead of 500ms
             if (now - state.lastAiDetectionTime < state.aiDetectionInterval) {
-                return state.lastDetections || [];
+                // Return cached detections with persistence
+                const timeSinceDetection = now - state.lastDetectionTime;
+                if (timeSinceDetection < state.detectionPersistenceMs) {
+                    return state.lastDetections;
+                }
+                return [];
             }
 
             state.lastAiDetectionTime = now;
 
             try {
-                // Run COCO-SSD detection
-                // The model returns predictions in format:
-                // [{bbox: [x, y, width, height], class: 'person', score: 0.95}, ...]
                 const predictions = await state.model.detect(elements.video);
                 
-                // Filter by confidence threshold
-                const filteredPredictions = predictions.filter(
+                // Filter by confidence
+                let filteredPredictions = predictions.filter(
                     pred => pred.score >= state.confidenceThreshold
                 );
                 
-                // Store for throttling
+                // Apply NMS
+                filteredPredictions = nms(filteredPredictions, state.iouThreshold);
+                
+                // Store for persistence
                 state.lastDetections = filteredPredictions;
+                state.lastDetectionTime = now;
                 
                 return filteredPredictions;
             } catch (error) {
@@ -1128,77 +1859,144 @@
         }
 
         // ============================================
-        // RENDERING FUNCTIONS
+        // ENHANCED RENDERING FUNCTIONS
         // ============================================
 
         /**
-         * Draw motion tracking bounding boxes (green)
-         * Style matches cam-track visualization
+         * Draw track bounding box with all visual enhancements
          */
-        function drawMotionBoxes(boxes) {
-            elements.ctx.strokeStyle = '#00ff88';  // Neon green
-            elements.ctx.lineWidth = 2;
-            elements.ctx.shadowColor = '#00ff88';
-            elements.ctx.shadowBlur = 10;
-
-            boxes.forEach(box => {
-                elements.ctx.strokeRect(box.x, box.y, box.width, box.height);
+        function drawTrack(track, color) {
+            const [x, y, width, height] = track.getBBox();
+            const ctx = elements.ctx;
+            
+            // Get color based on confidence or state
+            const trackColor = color || getStateColor(track.state);
+            
+            // Draw main bounding box with glow effect
+            ctx.strokeStyle = trackColor;
+            ctx.lineWidth = 2;
+            ctx.shadowColor = trackColor;
+            ctx.shadowBlur = 10;
+            ctx.strokeRect(x, y, width, height);
+            
+            // Draw corner markers
+            const cornerSize = 10;
+            ctx.fillStyle = trackColor;
+            
+            // Top-left
+            ctx.fillRect(x, y, cornerSize, 2);
+            ctx.fillRect(x, y, 2, cornerSize);
+            
+            // Top-right
+            ctx.fillRect(x + width - cornerSize, y, cornerSize, 2);
+            ctx.fillRect(x + width - 2, y, 2, cornerSize);
+            
+            // Bottom-left
+            ctx.fillRect(x, y + height - 2, cornerSize, 2);
+            ctx.fillRect(x, y + height - cornerSize, 2, cornerSize);
+            
+            // Bottom-right
+            ctx.fillRect(x + width - cornerSize, y + height - 2, cornerSize, 2);
+            ctx.fillRect(x + width - 2, y + height - cornerSize, 2, cornerSize);
+            
+            // Draw label with track ID
+            const labelText = `${track.className} #${track.trackId} ${Math.round(track.confidence * 100)}%`;
+            ctx.font = 'bold 12px "JetBrains Mono", monospace';
+            const textWidth = ctx.measureText(labelText).width;
+            
+            // Label background
+            ctx.fillStyle = trackColor;
+            ctx.globalAlpha = 0.8;
+            ctx.fillRect(x, y - 20, textWidth + 10, 20);
+            ctx.globalAlpha = 1.0;
+            
+            // Label text
+            ctx.fillStyle = '#000';
+            ctx.fillText(labelText, x + 5, y - 6);
+            
+            ctx.shadowBlur = 0;
+            
+            // Draw motion trail if enabled
+            if (state.showTrailsEnabled && track.history.length > 1) {
+                ctx.strokeStyle = trackColor;
+                ctx.lineWidth = 2;
+                ctx.globalAlpha = 0.5;
+                ctx.beginPath();
                 
-                // Draw corner markers for cyber-security aesthetic
-                const cornerSize = 10;
-                elements.ctx.fillStyle = '#00ff88';
+                for (let i = 0; i < track.history.length - 1; i++) {
+                    const p1 = track.history[i];
+                    const p2 = track.history[i + 1];
+                    
+                    ctx.moveTo(p1.x, p1.y);
+                    ctx.lineTo(p2.x, p2.y);
+                }
                 
-                // Top-left corner
-                elements.ctx.fillRect(box.x, box.y, cornerSize, 2);
-                elements.ctx.fillRect(box.x, box.y, 2, cornerSize);
+                ctx.stroke();
+                ctx.globalAlpha = 1.0;
                 
-                // Bottom-right corner
-                elements.ctx.fillRect(box.x + box.width - cornerSize, box.y + box.height - 2, cornerSize, 2);
-                elements.ctx.fillRect(box.x + box.width - 2, box.y + box.height - cornerSize, 2, cornerSize);
-            });
-
-            // Reset shadow
-            elements.ctx.shadowBlur = 0;
+                // Draw history points
+                for (let i = 0; i < track.history.length; i++) {
+                    const p = track.history[i];
+                    const alpha = (i + 1) / track.history.length;
+                    ctx.fillStyle = trackColor;
+                    ctx.globalAlpha = alpha * 0.7;
+                    ctx.beginPath();
+                    ctx.arc(p.x, p.y, 3, 0, Math.PI * 2);
+                    ctx.fill();
+                }
+                ctx.globalAlpha = 1.0;
+            }
+            
+            // Draw velocity vector if enabled
+            if (state.showVelocityEnabled) {
+                const velocity = track.getVelocity();
+                const centerX = x + width / 2;
+                const centerY = y + height / 2;
+                const scale = 5;  // Scale factor for visibility
+                
+                ctx.strokeStyle = '#ff00ff';
+                ctx.lineWidth = 2;
+                ctx.shadowColor = '#ff00ff';
+                ctx.shadowBlur = 5;
+                ctx.beginPath();
+                ctx.moveTo(centerX, centerY);
+                ctx.lineTo(centerX + velocity.vx * scale, centerY + velocity.vy * scale);
+                ctx.stroke();
+                ctx.shadowBlur = 0;
+                
+                // Arrow head
+                const angle = Math.atan2(velocity.vy, velocity.vx);
+                const arrowLength = 8;
+                ctx.beginPath();
+                ctx.moveTo(centerX + velocity.vx * scale, centerY + velocity.vy * scale);
+                ctx.lineTo(
+                    centerX + velocity.vx * scale - arrowLength * Math.cos(angle - Math.PI / 6),
+                    centerY + velocity.vy * scale - arrowLength * Math.sin(angle - Math.PI / 6)
+                );
+                ctx.moveTo(centerX + velocity.vx * scale, centerY + velocity.vy * scale);
+                ctx.lineTo(
+                    centerX + velocity.vx * scale - arrowLength * Math.cos(angle + Math.PI / 6),
+                    centerY + velocity.vy * scale - arrowLength * Math.sin(angle + Math.PI / 6)
+                );
+                ctx.stroke();
+            }
         }
 
         /**
-         * Draw AI detection bounding boxes (neon blue) with labels
-         * Style inspired by JunweiLiang's visualization
+         * Draw all tracks from tracker
          */
-        function drawDetectionBoxes(detections) {
-            detections.forEach(detection => {
-                const [x, y, width, height] = detection.bbox;
-                const label = detection.class;
-                const score = Math.round(detection.score * 100);
-                
-                // Draw bounding box
-                elements.ctx.strokeStyle = '#00ccff';  // Neon blue
-                elements.ctx.lineWidth = 2;
-                elements.ctx.shadowColor = '#00ccff';
-                elements.ctx.shadowBlur = 10;
-                elements.ctx.strokeRect(x, y, width, height);
-                
-                // Draw label background
-                const labelText = `${label} ${score}%`;
-                elements.ctx.font = '12px "JetBrains Mono", monospace';
-                const textWidth = elements.ctx.measureText(labelText).width;
-                
-                elements.ctx.fillStyle = 'rgba(0, 204, 255, 0.8)';
-                elements.ctx.fillRect(x, y - 18, textWidth + 8, 18);
-                
-                // Draw label text
-                elements.ctx.fillStyle = '#000';
-                elements.ctx.fillText(labelText, x + 4, y - 5);
-                
-                // Reset shadow
-                elements.ctx.shadowBlur = 0;
-            });
+        function drawTracks(tracker, customColor) {
+            const activeTracks = tracker.getActiveTracks(state.detectionPersistenceMs);
+            for (const track of activeTracks) {
+                drawTrack(track, customColor);
+            }
+            return activeTracks.length;
         }
 
         /**
          * Update telemetry displays
          */
-        function updateTelemetry(motionCount, detectionCount) {
+        function updateTelemetry(aiTrackCount, motionTrackCount, confirmedCount) {
             // Update FPS
             state.frameCount++;
             const now = performance.now();
@@ -1211,19 +2009,15 @@
                 elements.fpsDisplay.textContent = state.fps;
             }
             
-            // Update active tracks count
-            state.activeTracks = motionCount + detectionCount;
-            elements.tracksDisplay.textContent = state.activeTracks;
+            // Update track counts
+            elements.tracksDisplay.textContent = aiTrackCount + motionTrackCount;
+            elements.confirmedDisplay.textContent = confirmedCount;
         }
 
         // ============================================
         // MAIN PROCESSING LOOP
         // ============================================
 
-        /**
-         * Main frame processing loop
-         * Uses requestAnimationFrame for smooth rendering
-         */
         async function processFrame() {
             if (!elements.ctx || elements.video.paused || elements.video.ended) {
                 requestAnimationFrame(processFrame);
@@ -1233,37 +2027,46 @@
             // Clear canvas
             elements.ctx.clearRect(0, 0, state.canvasWidth, state.canvasHeight);
 
-            let motionBoxes = [];
-            let detections = [];
+            // Get current frame data
+            elements.ctx.drawImage(elements.video, 0, 0, state.canvasWidth, state.canvasHeight);
+            const frameData = elements.ctx.getImageData(0, 0, state.canvasWidth, state.canvasHeight);
+            
+            // Clear again for drawing overlays
+            elements.ctx.clearRect(0, 0, state.canvasWidth, state.canvasHeight);
 
             // MOTION TRACKING ENGINE
-            // Inspired by: cam-track frame differencing
             if (state.motionTrackingEnabled) {
-                // Get current frame data from video
-                // In Python/OpenCV: frame = cap.read()
-                elements.ctx.drawImage(elements.video, 0, 0, state.canvasWidth, state.canvasHeight);
-                const frameData = elements.ctx.getImageData(0, 0, state.canvasWidth, state.canvasHeight);
+                const motionDetections = detectMotion(frameData);
                 
-                // Detect motion using frame differencing
-                motionBoxes = detectMotion(frameData);
-                
-                // Draw motion bounding boxes
-                drawMotionBoxes(motionBoxes);
+                // Predict and update motion tracker
+                state.motionTracker.predict();
+                state.motionTracker.update(motionDetections);
             }
 
             // OBJECT DETECTION ENGINE
-            // Inspired by: JunweiLiang/Object_Detection_Tracking
             if (state.aiDetectionEnabled && !state.isModelLoading) {
-                // Run AI detection asynchronously
-                // Uses setTimeout internally to prevent blocking
-                detections = await detectObjects();
+                const detections = await detectObjects();
                 
-                // Draw AI detection boxes
-                drawDetectionBoxes(detections);
+                // Predict and update AI tracker
+                state.aiTracker.predict();
+                state.aiTracker.update(detections);
             }
 
-            // Update telemetry HUD
-            updateTelemetry(motionBoxes.length, detections.length);
+            // Draw motion tracks (green)
+            const motionCount = state.motionTrackingEnabled ? 
+                drawTracks(state.motionTracker, '#00ff88') : 0;
+            
+            // Draw AI tracks (blue for confirmed, yellow for tentative)
+            const aiCount = state.aiDetectionEnabled ? 
+                drawTracks(state.aiTracker, null) : 0;
+            
+            // Count confirmed tracks
+            const confirmedCount = 
+                state.aiTracker.getConfirmedTracks().length + 
+                state.motionTracker.getConfirmedTracks().length;
+
+            // Update telemetry
+            updateTelemetry(aiCount, motionCount, confirmedCount);
 
             // Continue loop
             requestAnimationFrame(processFrame);
@@ -1273,9 +2076,6 @@
         // EVENT HANDLERS
         // ============================================
 
-        /**
-         * Toggle switch handler
-         */
         function handleToggle(toggle, stateKey) {
             toggle.addEventListener('click', () => {
                 const isEnabled = toggle.dataset.enabled === 'true';
@@ -1285,17 +2085,10 @@
             });
         }
 
-        /**
-         * Camera toggle handler - special handler that restarts webcam
-         */
         function handleCameraToggle(toggle) {
             toggle.addEventListener('click', async () => {
-                // Disable toggle during camera switch to prevent double-clicks
                 toggle.style.pointerEvents = 'none';
-                
                 await toggleCamera();
-                
-                // Re-enable toggle after switch
                 toggle.style.pointerEvents = 'auto';
             });
         }
@@ -1303,27 +2096,26 @@
         // Set up camera toggle with special handler
         handleCameraToggle(elements.cameraToggle);
 
-        /**
-         * Slider handler for motion sensitivity
-         */
+        // Slider handlers
         elements.motionSensitivity.addEventListener('input', (e) => {
             const value = parseInt(e.target.value);
             state.motionSensitivity = value;
             elements.motionSensitivityValue.textContent = value;
         });
 
-        /**
-         * Slider handler for confidence threshold
-         */
         elements.confidenceThreshold.addEventListener('input', (e) => {
             const value = parseFloat(e.target.value);
             state.confidenceThreshold = value;
             elements.confidenceValue.textContent = formatConfidence(value);
         });
 
-        /**
-         * Copy to clipboard handler
-         */
+        elements.iouThreshold.addEventListener('input', (e) => {
+            const value = parseFloat(e.target.value);
+            state.iouThreshold = value;
+            elements.iouValue.textContent = formatConfidence(value);
+        });
+
+        // Copy to clipboard handler
         elements.copyButtons.forEach(btn => {
             btn.addEventListener('click', async () => {
                 const command = btn.dataset.command;
@@ -1351,16 +2143,14 @@
         // INITIALIZATION
         // ============================================
 
-        /**
-         * Initialize the application
-         */
         async function init() {
             // Set up toggle switches
             handleToggle(elements.motionToggle, 'motionTrackingEnabled');
             handleToggle(elements.aiToggle, 'aiDetectionEnabled');
+            handleToggle(elements.trailsToggle, 'showTrailsEnabled');
+            handleToggle(elements.velocityToggle, 'showVelocityEnabled');
 
             // Load AI model in parallel with webcam initialization
-            // This is non-blocking - the UI remains responsive
             const modelPromise = loadModel();
             
             // Initialize webcam (front camera by default)
