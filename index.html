@@ -137,7 +137,11 @@
             width: 100%;
             height: 100%;
             object-fit: cover;
-            transform: scaleX(-1); /* Mirror effect */
+            transform: scaleX(-1); /* Mirror effect - for front camera */
+        }
+
+        #webcam.no-mirror {
+            transform: none; /* No mirror - for back camera */
         }
 
         #overlay-canvas {
@@ -148,6 +152,10 @@
             height: 100%;
             pointer-events: none;
             transform: scaleX(-1); /* Mirror effect to match video */
+        }
+
+        #overlay-canvas.no-mirror {
+            transform: none; /* No mirror - for back camera */
         }
 
         /* ============================================
@@ -574,6 +582,16 @@
                 </div>
             </div>
 
+            <!-- Camera Controls Section -->
+            <div class="panel-section">
+                <h3 class="section-title">Camera Controls</h3>
+                
+                <div class="toggle-item">
+                    <span class="toggle-label">Use Back Camera</span>
+                    <div class="toggle-switch" id="camera-toggle" data-enabled="false"></div>
+                </div>
+            </div>
+
             <!-- Sliders Section -->
             <div class="panel-section">
                 <h3 class="section-title">Sensitivity Settings</h3>
@@ -681,6 +699,9 @@
             motionTrackingEnabled: true,
             aiDetectionEnabled: true,
             
+            // Camera settings
+            useBackCamera: false,       // false = front camera (user), true = back camera (environment)
+            
             // Sensitivity settings
             motionSensitivity: 25,      // Threshold for motion detection (0-255)
             confidenceThreshold: 0.5,   // Minimum confidence for AI detection (0-1)
@@ -724,6 +745,7 @@
             // Controls
             motionToggle: document.getElementById('motion-toggle'),
             aiToggle: document.getElementById('ai-toggle'),
+            cameraToggle: document.getElementById('camera-toggle'),
             motionSensitivity: document.getElementById('motion-sensitivity'),
             motionSensitivityValue: document.getElementById('motion-sensitivity-value'),
             confidenceThreshold: document.getElementById('confidence-threshold'),
@@ -759,21 +781,29 @@
         /**
          * Initialize webcam with 720p constraints
          * Handles permission errors gracefully
+         * Supports both front (user) and back (environment) cameras
          */
         async function initWebcam() {
             try {
+                // Stop any existing stream before starting a new one
+                stopWebcamStream();
+
                 // Request webcam with 720p resolution
+                const facingMode = state.useBackCamera ? 'environment' : 'user';
                 const constraints = {
                     video: {
                         width: { ideal: 1280 },
                         height: { ideal: 720 },
-                        facingMode: 'user'
+                        facingMode: facingMode
                     },
                     audio: false
                 };
 
                 const stream = await navigator.mediaDevices.getUserMedia(constraints);
                 elements.video.srcObject = stream;
+                
+                // Update CSS mirroring based on camera selection
+                updateCameraMirroring();
                 
                 // Wait for video metadata to load
                 await new Promise((resolve) => {
@@ -790,7 +820,7 @@
                 // Initialize canvas with video dimensions
                 initCanvas();
                 
-                // Start the main processing loop
+                // Start the main processing loop if not already running
                 requestAnimationFrame(processFrame);
                 
             } catch (error) {
@@ -798,7 +828,64 @@
                 elements.webcamStatus.textContent = 'ERROR';
                 elements.webcamStatus.className = 'telemetry-value status-error';
                 elements.errorMessage.classList.add('visible');
+                
+                // If back camera fails, fall back to front camera
+                if (state.useBackCamera) {
+                    console.log('Back camera failed, falling back to front camera');
+                    state.useBackCamera = false;
+                    updateCameraMirroring();
+                    elements.cameraToggle.dataset.enabled = 'false';
+                    elements.cameraToggle.classList.remove('active');
+                    // Retry with front camera
+                    await initWebcam();
+                }
             }
+        }
+
+        /**
+         * Stop the current webcam stream
+         * Releases camera resources before switching
+         */
+        function stopWebcamStream() {
+            if (elements.video.srcObject) {
+                const stream = elements.video.srcObject;
+                const tracks = stream.getTracks();
+                tracks.forEach(track => track.stop());
+                elements.video.srcObject = null;
+            }
+        }
+
+        /**
+         * Update CSS mirroring based on camera selection
+         * Front camera (user): mirrored for natural feel
+         * Back camera (environment): not mirrored for accurate viewing
+         */
+        function updateCameraMirroring() {
+            if (state.useBackCamera) {
+                // Back camera: remove mirroring
+                elements.video.classList.add('no-mirror');
+                elements.canvas.classList.add('no-mirror');
+            } else {
+                // Front camera: apply mirroring
+                elements.video.classList.remove('no-mirror');
+                elements.canvas.classList.remove('no-mirror');
+            }
+        }
+
+        /**
+         * Toggle between front and back camera
+         * Restarts webcam with new constraints
+         */
+        async function toggleCamera() {
+            state.useBackCamera = !state.useBackCamera;
+            console.log(`Switching to ${state.useBackCamera ? 'back' : 'front'} camera`);
+            
+            // Update UI
+            elements.cameraToggle.dataset.enabled = state.useBackCamera.toString();
+            elements.cameraToggle.classList.toggle('active', state.useBackCamera);
+            
+            // Restart webcam with new camera
+            await initWebcam();
         }
 
         /**
@@ -1199,6 +1286,24 @@
         }
 
         /**
+         * Camera toggle handler - special handler that restarts webcam
+         */
+        function handleCameraToggle(toggle) {
+            toggle.addEventListener('click', async () => {
+                // Disable toggle during camera switch to prevent double-clicks
+                toggle.style.pointerEvents = 'none';
+                
+                await toggleCamera();
+                
+                // Re-enable toggle after switch
+                toggle.style.pointerEvents = 'auto';
+            });
+        }
+
+        // Set up camera toggle with special handler
+        handleCameraToggle(elements.cameraToggle);
+
+        /**
          * Slider handler for motion sensitivity
          */
         elements.motionSensitivity.addEventListener('input', (e) => {
@@ -1258,7 +1363,7 @@
             // This is non-blocking - the UI remains responsive
             const modelPromise = loadModel();
             
-            // Initialize webcam
+            // Initialize webcam (front camera by default)
             await initWebcam();
             
             // Ensure model is loaded (if not already)
